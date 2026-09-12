@@ -191,6 +191,7 @@ class Daemon:
         self.macros = Macros()         # voice shortcuts, run without the model
         self.partner = Partner(self)   # ChatGPT partner loop
         self.last_confirm = ""         # "yes" | "no" | "timeout" - set by confirm()
+        self.last_inference_model = "" # model name reported by Ollama for the most recent chat request
         self.history: List[dict] = []
         self._speak_turn = True
         self.last_tools: List[dict] = []
@@ -308,7 +309,8 @@ class Daemon:
     def status(self) -> dict:
         return {"version": __version__, "nova_version": os.environ.get("NOVA_VERSION", "dev"), "state": self.state, "muted": self.muted, "resting": self.resting, "hold": self.hold,
                 "idle_s": int(time.time() - self.last_activity),
-                "speaking": self.speaker.speaking.is_set(), "model": self.cfg.model,
+                "speaking": self.speaker.speaking.is_set(), "model": self.llm.model,
+                "model_used": self.last_inference_model,
                 "voice": self.cfg.voice, "listen_mode": self.cfg.listen_mode,
                 "echo_cancel": self.aec.active, "control": self.cfg.allow_control,
                 "uptime_s": int(time.time() - self.started), "history_turns": len(self.history) // 2,
@@ -591,6 +593,7 @@ class Daemon:
                     if "tool_calls" in chunk:
                         pending_calls += chunk["tool_calls"]
                     if "done" in chunk:
+                        self.last_inference_model = chunk["done"].get("model") or self.last_inference_model
                         log.info("llm done: %s", chunk["done"])
                 if stop.is_set():
                     break
@@ -788,6 +791,33 @@ class Daemon:
             used = [t["name"] for t in self.last_tools]
         needs_user = self.last_confirm == "timeout"
         return report, used, needs_user
+
+    def set_model(self, name: str) -> str:
+        """Switch the inference model for real: validate, drop the old one from
+        VRAM (27B + another model does not fit beside speech and embeddings),
+        point the client at the new name, warm it. Conversation history, memory
+        and state are Nova's and untouched by this."""
+        models = {m["name"]: m for m in self.llm.installed()}
+        if name not in models:
+            close = [n for n in models if name.lower().split(":")[0] in n.lower()]
+            return f"no such model; installed: {', '.join(sorted(models))}" + (f" - did you mean {close[0]}?" if close else "")
+        if not models[name]["tools"] or models[name]["embedding"]:
+            return f"{name} cannot use tools; pick another"
+        old = self.llm.model
+        if name == old:
+            return f"already using {name}"
+        self.llm.model = name
+        self.cfg.model = name
+        if not models[name]["vision"]:
+            self.cfg.vision_model = old if models.get(old, {}).get("vision") else "qwen3.5:9b"
+        else:
+            self.cfg.vision_model = ""
+        self.cfg.save()
+        if old != self.cfg.embed_model:
+            self.llm.unload(old)
+        threading.Thread(target=self.llm.warm, name="warm-llm", daemon=True).start()
+        log.info("model switched: %s -> %s (old unloaded, new loading)", old, name)
+        return f"switched to {name}; {old} unloaded. The first answer may take up to a minute while it loads."
 
     def set_control(self, on: bool) -> str:
         """Keyboard/mouse control on or off, live."""
@@ -1098,7 +1128,8 @@ class Daemon:
         if cmd in ("ask", "hear"):
             self.last_tools = []
             reply = self.on_utterance(str(req.get("text", "")), source="text" if cmd == "ask" else "voice")
-            return {"ok": True, "reply": reply, "tools": list(self.last_tools), "hold": self.hold}
+            return {"ok": True, "reply": reply, "tools": list(self.last_tools), "hold": self.hold,
+                    "model": self.llm.model, "model_used": self.last_inference_model}
         if cmd == "mictest":
             return {"ok": True, **self.mic_test(float(req.get("seconds", 5)))}
         if cmd == "partner":
@@ -1117,6 +1148,8 @@ class Daemon:
                     return {"ok": True, "reply": r.text, "id": r.id}
                 except Exception as exc:
                     return {"ok": False, "error": str(exc)}
+        if cmd == "set_model":
+            return {"ok": True, "result": self.set_model(str(req.get("name", ""))), "model": self.llm.model}
         if cmd == "control":
             return {"ok": True, "result": self.set_control(bool(req.get("on")))}
         if cmd == "shortcut":

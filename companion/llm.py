@@ -98,7 +98,8 @@ class Ollama:
                     if m.get("tool_calls"):
                         yield {"tool_calls": m["tool_calls"]}
                     if d.get("done"):
-                        yield {"done": {k: d.get(k) for k in ("eval_count", "eval_duration",
+                        # `model` is what the server generated with - the ground truth for switching
+                        yield {"done": {k: d.get(k) for k in ("model", "eval_count", "eval_duration",
                                                               "prompt_eval_count", "load_duration")}}
         except httpx.HTTPError as exc:
             raise LlmError(f"ollama unreachable: {exc}")
