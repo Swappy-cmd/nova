@@ -130,7 +130,7 @@ def cmd_status(args):
     st = _send({"cmd": "status"}, 5)
     if not st:
         print("not running"); return 1
-    for k in ("state", "muted", "speaking", "resting", "hold", "idle_s", "model", "voice", "listen_mode", "echo_cancel", "control",
+    for k in ("state", "muted", "speaking", "resting", "hold", "idle_s", "model", "model_used", "voice", "listen_mode", "echo_cancel", "control",
               "uptime_s", "history_turns"):
         print(f"{k:14} {st.get(k)}")
     print(f"{'memory':14} {st.get('memory')}")
@@ -492,9 +492,8 @@ def cmd_model(args):
         else:
             cfg.vision_model = ""
         cfg.save(); print(f"model = {cfg.model}")
-        if _send({"cmd": "status"}, 5):
-            r = _send({"cmd": "ask", "text": f"(system: switch your model to {cfg.model} using set_model now, and reply with one word.)"}, 120)
-            print("switched live" if r and any(t["name"] == "set_model" for t in r.get("tools", [])) else "restart to apply: ai stop && ai start")
+        r = _send({"cmd": "set_model", "name": cfg.model}, 120)
+        print(r.get("result") if r else "Nova is not running; it will use this model at the next start")
         return 0
     for m in sorted(models, key=lambda m: m["size_gb"]):
         cur = "  <- current" if m["name"] == cfg.model else ""

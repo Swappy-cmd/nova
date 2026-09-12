@@ -669,22 +669,7 @@ def _reset_style(ctx):
       "answer better but take longer to load (up to a minute) and use more VRAM.",
       {"name": {"type": "string", "description": "exact model name, e.g. qwen3.8:27b"}}, ["name"])
 def _set_model(ctx, name: str):
-    models = {m["name"]: m for m in ctx.llm.installed()}
-    if name not in models:
-        close = [n for n in models if name.lower().split(":")[0] in n.lower()]
-        return f"no such model; installed: {', '.join(models)}" + (f" - did you mean {close[0]}?" if close else "")
-    if not models[name]["tools"] or models[name]["embedding"]:
-        return f"{name} cannot use tools; pick another"
-    old = ctx.cfg.model
-    ctx.cfg.model = name
-    ctx.cfg.save()
-    ctx.llm.model = name
-    if not models[name]["vision"] and not ctx.cfg.vision_model:
-        ctx.cfg.vision_model = old if models.get(old, {}).get("vision") else "qwen3.5:9b"
-        ctx.cfg.save()
-    import threading
-    threading.Thread(target=ctx.llm.warm, daemon=True).start()
-    return f"switched to {name} (loading it now; the first answer may take up to a minute)"
+    return ctx.set_model(name)
 
 
 @tool("list_models", "List the installed language models Nova could use, with size and whether they can see images.")
