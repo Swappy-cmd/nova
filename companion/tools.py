@@ -733,6 +733,10 @@ def _stop_auto(ctx):
     return "automation stopped"
 
 
+# Extra tool modules register themselves on import (same @tool decorator).
+from . import tools_files, tools_partner, tools_update  # noqa: E402,F401
+
+
 def call(ctx, name: str, args: Any) -> str:
     fn = HANDLERS.get(name)
     if fn is None:

@@ -11,7 +11,8 @@ CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / 
 # COMPANION_CONFIG lets the self-test run on a throwaway copy of the settings.
 CONFIG_FILE = Path(os.environ["COMPANION_CONFIG"]) if os.environ.get("COMPANION_CONFIG") else CONFIG_DIR / "config.json"
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "companion"
-RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "companion"
+RUNTIME_DIR = Path(os.environ["COMPANION_RUNTIME"]) if os.environ.get("COMPANION_RUNTIME") else \
+    Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "companion"
 SOCKET = RUNTIME_DIR / "control.sock"
 PIDFILE = RUNTIME_DIR / "daemon.pid"
 LOGFILE = DATA_DIR / "daemon.log"

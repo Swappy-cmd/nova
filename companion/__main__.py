@@ -10,6 +10,7 @@
   companion chat [-c]        live transcript of what Nova hears/says, and type to talk (-c: show previous conversation)
   companion model [NAME]     list installed models / switch Nova's brain
   companion shortcut [add|remove|run]   voice shortcuts: phrase -> actions, no model involved
+  companion partner browser|start "goal"|status|stop|resume|ask "q"   work with ChatGPT automatically
   companion remember "fact"
   companion recall "query"
   companion facts            list memory
@@ -71,14 +72,23 @@ def _running_pid() -> int:
 
 
 def cmd_start(args):
+    from .supervisor import supervisor_pid, worker_root, version_of
     if _running_pid() and _send({"cmd": "status"}, 5):
         print("already running"); return 0
     ensure_dirs()
     env = dict(os.environ)
     log = open(LOGFILE, "ab")
-    p = subprocess.Popen([sys.executable, "-m", "companion", "_daemon"], stdout=log, stderr=log,
-                         stdin=subprocess.DEVNULL, start_new_session=True, env=env)
-    print(f"starting (pid {p.pid}) - loading speech models, ~30 s the first time...")
+    if "--no-supervisor" in args:
+        p = subprocess.Popen([sys.executable, "-m", "companion", "_daemon"], stdout=log, stderr=log,
+                             stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+    else:
+        if supervisor_pid():
+            print("supervisor already running; asking it to restart the worker"); 
+            from .supervisor import send_command; send_command("restart")
+        else:
+            p = subprocess.Popen([sys.executable, "-m", "companion", "_supervisor"], stdout=log, stderr=log,
+                                 stdin=subprocess.DEVNULL, start_new_session=True, env=env)
+    print(f"starting Nova {version_of(worker_root())} - loading speech models...")
     for _ in range(600):
         time.sleep(0.5)
         st = _send({"cmd": "status"}, 5)
@@ -94,7 +104,18 @@ def cmd_start(args):
 
 
 def cmd_stop(args):
+    from .supervisor import supervisor_pid, send_command
+    sp = supervisor_pid()
     pid = _running_pid()
+    if sp:
+        send_command("stop")
+        for _ in range(120):
+            if not Path(f"/proc/{sp}").exists():
+                print("stopped; models unloaded"); return 0
+            time.sleep(0.5)
+        print("supervisor did not stop in time; killing"); os.kill(sp, 9)
+        if pid: os.kill(pid, 9)
+        return 1
     if not pid:
         print("not running"); return 0
     _send({"cmd": "quit"}, 5)
@@ -214,6 +235,8 @@ def _chat_format(line: str):
         return f"{D}{ts}      ▶ speaking{X}"
     if msg.startswith("phase: done"):
         return f"{D}{ts}      ✓ {msg[7:]}{X}"
+    if msg.startswith("phase: chatgpt") or msg.startswith("phase: partner"):
+        return f"{B}{ts}      ⇄ {msg[7:]}{X}"
     if msg.startswith("tool ") and " -> " in msg:
         name, result = msg[5:].split(" -> ", 1)
         return f"{D}{ts}        ↳ {result[:120]}{X}"
@@ -364,6 +387,73 @@ def cmd_shortcut(args):
         r = _send({"cmd": "shortcut", "actions": hit[1]}, 60)
         print(r.get("result") if r else "Nova is not running"); return 0
     print(cmd_shortcut.__doc__); return 2
+
+
+def cmd_partner(args):
+    """ai partner browser            (re)start Brave with the debugging port Nova needs
+       ai partner start "goal"       work on a goal with ChatGPT until it says NOVA-DONE
+       ai partner status | stop | resume
+       ai partner ask "question"     one question, prints the full reply"""
+    sub = args[0] if args else "status"
+    if sub == "browser":
+        import shutil, urllib.request
+        try:
+            urllib.request.urlopen("http://127.0.0.1:9222/json/version", timeout=2).read()
+            print("Brave already has its debugging port open. Open https://chatgpt.com there and log in if needed."); return 0
+        except Exception:
+            pass
+        if subprocess.run(["pgrep", "-f", "app/brave/brave"], capture_output=True).returncode == 0:
+            print("Brave is running WITHOUT the debugging port. Close every Brave window (Ctrl-Shift-Q), then run this again.")
+            return 1
+        cmd = (["flatpak", "run", "com.brave.Browser"] if shutil.which("flatpak") else ["brave-browser"]) + \
+              ["--remote-debugging-port=9222", "https://chatgpt.com/"]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        print("starting Brave with the debugging port; log in to ChatGPT there if asked, then: ai partner status")
+        return 0
+    if sub == "start" and len(args) >= 2:
+        r = _send({"cmd": "partner", "sub": "start", "goal": " ".join(args[1:])}, 30)
+    elif sub == "ask" and len(args) >= 2:
+        print("asking ChatGPT ...", flush=True)
+        r = _send({"cmd": "partner", "sub": "ask", "text": " ".join(args[1:])}, 900)
+        if r and r.get("ok"):
+            print(r["reply"]); return 0
+    elif sub in ("stop", "resume", "status"):
+        r = _send({"cmd": "partner", "sub": sub}, 30)
+    else:
+        print(cmd_partner.__doc__); return 2
+    if r is None:
+        print("Nova is not running (ai start)"); return 1
+    if sub == "status":
+        for k in ("status", "running", "turn", "max_turns", "chatgpt_state", "goal", "conversation_url", "pause_reason", "error", "processed_count"):
+            if k in r:
+                print(f"  {k:16} {r[k]}")
+        return 0
+    print(r.get("result") or r.get("error")); return 0 if r.get("ok") else 1
+
+
+def cmd_update(args):
+    """ai update begin | test | apply | rollback | list"""
+    from . import update
+    sub = args[0] if args else "list"
+    try:
+        if sub == "begin":
+            print(update.begin())
+        elif sub == "test":
+            print(update.test())
+        elif sub == "apply":
+            print(update.listing())
+            if input("Create a new version and switch Nova to it? Type YES: ").strip() != "YES":
+                print("not applied"); return 1
+            print(update.apply(" ".join(args[1:])))
+        elif sub == "rollback":
+            if input("Roll back to the previous version? Type YES: ").strip() != "YES":
+                print("not rolled back"); return 1
+            print(update.rollback())
+        else:
+            print(update.listing())
+    except Exception as exc:
+        print("error:", exc); return 1
+    return 0
 
 
 def cmd_model(args):
@@ -722,7 +812,7 @@ COMMANDS = {
     "remember": cmd_remember, "recall": cmd_recall, "facts": cmd_facts, "forget": cmd_forget,
     "reminders": cmd_reminders, "remind": cmd_remind, "hotkeys": cmd_hotkeys, "config": cmd_config,
     "state": cmd_state, "flag": _simple("flag"), "chat": cmd_chat, "mic": cmd_mic, "settings": cmd_settings,
-    "model": cmd_model, "shortcut": cmd_shortcut, "shortcuts": cmd_shortcut,
+    "model": cmd_model, "shortcut": cmd_shortcut, "shortcuts": cmd_shortcut, "partner": cmd_partner, "update": cmd_update, "_supervisor": lambda a: __import__("companion.supervisor", fromlist=["main"]).main(),
     "test": lambda args: __import__("companion.selftest", fromlist=["run"]).run(args),
 }
 
