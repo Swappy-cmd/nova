@@ -32,6 +32,18 @@ class Config:
     vision_model: str = ""             # empty = use `model` (it has vision)
     video_model: str = ""              # scene-writing model for study videos; empty = Local AI's default (27B, better code)
     embed_model: str = "qwen3-embedding:0.6b"
+    # Tool router: a small model that only picks WHICH tool (or none) from a Nova-built snapshot.
+    # Measured 12 Sep with the 27B resident and a 1.2k-token routing prompt:
+    #   qwen3.5:9b  num_gpu 20 = 4.4 s/turn +4.6 GB | 30 = 0.9-1.4 s +6.0 GB | all = 0.24 s +7.9 GB (OOM risk)
+    #   qwen3.5:4b  all layers, num_ctx 4096 = 0.23 s/turn +4.3 GB, same routing accuracy (9/10) as the 9B
+    # so the 4B fully on the GPU is the default: fastest, least VRAM, and no CPU/GPU juggling.
+    # A 10-minute idle unload avoids a ~4 s cold load on every voice turn.
+    router_model: str = "qwen3.5:4b"
+    router_enabled: bool = True
+    router_keep_alive: str = "10m"
+    router_num_gpu: int = 99           # all layers; lower it (e.g. 20) to push the router onto CPU RAM
+    router_num_ctx: int = 4096         # the routing prompt is ~1.2k tokens; bounding this bounds VRAM
+    router_min_confidence: float = 0.6 # below this the reasoning model gets the full toolset (today's behaviour)
     ollama: str = "http://127.0.0.1:11434"
     keep_alive: str = "30m"            # how long Ollama keeps the model loaded while running
     idle_unload_minutes: float = 20.0  # release whisper/kokoro (and the LLM) after this much silence; reload on demand

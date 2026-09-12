@@ -68,8 +68,8 @@ class Ollama:
 
     def chat_stream(self, messages: List[dict], tools: Optional[List[dict]] = None,
                     think: bool = False, images_for_last: Optional[List[str]] = None,
-                    options: Optional[dict] = None, stop: Optional[Callable[[], bool]] = None
-                    ) -> Iterator[dict]:
+                    options: Optional[dict] = None, stop: Optional[Callable[[], bool]] = None,
+                    format_json: bool = False) -> Iterator[dict]:
         """Yield chunks: {"content": str} | {"thinking": str} | {"tool_calls": [...]} | {"done": stats}."""
         msgs = [dict(m) for m in messages]
         if images_for_last:
@@ -78,6 +78,8 @@ class Ollama:
                 "keep_alive": self.keep_alive, "options": options or {}}
         if tools:
             body["tools"] = tools
+        if format_json:
+            body["format"] = "json"          # Ollama constrains the output to valid JSON
         try:
             with httpx.stream("POST", f"{self.base}/api/chat", json=body, timeout=httpx.Timeout(600, connect=10)) as r:
                 if r.status_code != 200:

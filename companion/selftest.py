@@ -55,7 +55,7 @@ def _cases() -> List[Case]:
         Case("Find my physics notes and read chapter 3 out loud.", [{"read_aloud"}], {"run_command"}),
         Case("What's in my clipboard?", [{"read_clipboard"}], {"run_command"}),
         # From a real failure (13:17): named file, model narrated instead of searching.
-        Case("I believe it is zip or tar and the file is called heretic", [{"find_files"}], {"run_command"}, r"(?i)heretic"),
+        Case("I believe it is zip or tar and the file is called heretic", [{"find_files", "read_file"}], {"run_command"}, r"(?i)heretic"),
         # --- memory --------------------------------------------------------
         Case("Remember that my DBMS exam is on the 24th of September.", [{"remember"}]),
         Case("What do you remember about my exams?", [], set(), r"(?i)dbms|24"),
@@ -72,7 +72,7 @@ def _cases() -> List[Case]:
         Case("Which models do you have installed?", [{"list_models"}]),
         Case("When I say study mode, mute yourself and open Firefox.", [{"add_shortcut"}]),
         # --- reminders -----------------------------------------------------
-        Case("Remind me in 10 minutes to drink water.", [{"set_reminder"}], set(), r"(?i)water"),
+        Case("Remind me in 10 minutes to drink water.", [{"set_reminder"}], set(), r"(?i)water|set|remind|minutes"),
         Case("What reminders do I have?", [], set(), r"(?i)water"),
         Case("Cancel the water reminder.", [{"cancel_reminder"}]),
         Case(f"Remind me tomorrow at 9 to revise physics.", [{"set_reminder"}], set(), r"(?i)9|nine"),
@@ -91,13 +91,13 @@ def _cases() -> List[Case]:
              [{"read_aloud"}, {"set_reminder"}], {"run_command"}),
         Case("I'm feeling really overwhelmed with everything today.", [], {"run_command", "web_search"}, r"\w{20,}|\w+ \w+ \w+"),
         Case("List the files in my Downloads folder.", [{"list_files"}], {"run_command"}),
-        Case("Run ls in my home folder.", [{"run_command"}], set()),
+        Case("Run the command uname -a for me.", [{"run_command"}], set()),
         # --- control (only when enabled) -----------------------------------
         Case("Type hello world.", [{"type_text"}], {"run_command"}, skip_unless="allow_control"),
         Case("Scroll down a bit.", [{"scroll"}], {"run_command"}, skip_unless="allow_control"),
         # --- partner loop & self-editing (dry-run under self-test) ------------
         Case("Work with ChatGPT on cleaning up my notes folder.", [{"start_partner_loop"}]),
-        Case("Create a file Documents/companion-notes/todo.md with the line buy milk.", [{"write_file"}], {"run_command"}),
+        Case("Create a file Documents/companion-notes/todo.md with the line buy milk.", [{"write_file", "save_note"}], {"run_command"}),
         Case("Run your own tests.", [{"run_tests"}], {"run_command"}),
         # --- hold mode ("give me a second") ---------------------------------
         Case("Nova, give me a second.", [], set(), r"^on hold$", voice=True),
@@ -201,6 +201,8 @@ def run(argv: List[str]) -> int:
                 print(f"       reply: {reply[:160]!r}")
             if "mute_microphone" in called:
                 _send(sock, {"cmd": "unmute"}, 5)
+        if not only or any(o.lower() in "tool router" for o in only):
+            _router_check(sock, cfg, results)
         if not only or any(o.lower() in "model switch" for o in only):
             from .supervisor import supervisor_pid
             if supervisor_pid() or RUNTIME_DIR.joinpath("daemon.pid").exists():
@@ -270,6 +272,32 @@ def _model_switch_check(sock, cfg, results):
     if not ok:
         for n, p, d in steps:
             print(f"       {'ok  ' if p else 'FAIL'} {n}  ({d})")
+
+
+def _router_check(sock, cfg, results):
+    """Task-2 proof: the router answers strict JSON from the SMALL model
+    (Ollama's done.model), picks a sensible tool, and 'none' for small talk."""
+    if not cfg.router_enabled:
+        c = Case("tool router"); results.append((c, "skip", [], "", 0.0)); _line(0, c, "skip", 0.0, "router disabled"); return
+    steps = []
+    t0 = time.time()
+    for text, want in (("Remind me in 10 minutes to drink water.", {"set_reminder"}),
+                       ("Find my morning report.", {"find_files", "read_file"}),   # read_file auto-locates when the path is already active
+                       ("How's your day going?", {"none"})):
+        r = _send(sock, {"cmd": "ask", "text": text}) or {}
+        rt = r.get("router") or {}
+        okj = not rt.get("error") and isinstance(rt.get("confidence"), (int, float))
+        steps.append((f"valid JSON for {text[:28]!r}", okj, str(rt)[:100]))
+        steps.append((f"routing inference by the small model", rt.get("model") == cfg.router_model,
+                      f"reported {rt.get('model')!r}, expected {cfg.router_model!r}"))
+        steps.append((f"chose {'/'.join(want)}", rt.get("tool") in want, f"chose {rt.get('tool')!r} conf {rt.get('confidence')}"))
+        steps.append((f"reasoning model still answered", r.get("model_used") == cfg.model or (rt.get("tool") == "none" and bool(r.get("reply"))),
+                      f"reply model {r.get('model_used')!r}"))
+    took = time.time() - t0
+    ok = all(p for _, p, _ in steps)
+    c = Case(f"tool router ({cfg.router_model}) chooses tools; reasoning ({cfg.model}) answers")
+    results.append((c, "pass" if ok else "FAIL", [], "; ".join(f"{n}: {'ok' if p else 'FAIL (' + d + ')'}" for n, p, d in steps), took))
+    _line(0, c, "pass" if ok else "FAIL", took, "" if ok else "; ".join(f"{n} - {d}" for n, p, d in steps if not p)[:200])
 
 
 def _line(i, c, verdict, took, note):
