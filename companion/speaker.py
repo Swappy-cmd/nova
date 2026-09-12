@@ -1,0 +1,174 @@
+"""Speak text as it arrives. Sentences are synthesised ahead of playback in
+a small queue; `stop()` kills the player and unwinds within one sentence.
+
+`feed()` accepts partial text (streaming LLM tokens) and speaks each clause
+as soon as it is complete, so the reply is audible while it is still being
+written.
+"""
+from __future__ import annotations
+
+import logging
+import queue
+import re
+import threading
+from typing import Callable, Optional
+
+from .audio import Player
+from .speech import Kokoro, SpeechError, to_pcm16
+
+log = logging.getLogger("companion.speaker")
+
+LOOKAHEAD = 6
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|(?<=[.!?])$|\n+")
+_CLAUSE_MIN = 40      # chars before we split on , ; : —
+
+
+def clean_for_speech(text: str) -> str:
+    out = re.sub(r"```[\w-]*\n(.*?)```", " (code block) ", text, flags=re.S)
+    out = re.sub(r"`([^`]*)`", r"\1", out)
+    out = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", out)
+    out = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", out)
+    out = re.sub(r"^\s{0,3}#{1,6}\s*", "", out, flags=re.M)
+    out = re.sub(r"(\*\*|__|\*|_|~~)", "", out)
+    out = re.sub(r"^\s{0,3}>\s?", "", out, flags=re.M)
+    out = re.sub(r"^\s*[-*+]\s+", "", out, flags=re.M)
+    out = re.sub(r"^\s*\|.*\|\s*$", " ", out, flags=re.M)
+    out = re.sub(r"[\U0001F300-\U0001FAFF☀-➿]", "", out)   # emoji
+    out = re.sub(r"[ \t]+", " ", out)
+    return out.strip()
+
+
+class Speaker:
+    def __init__(self, tts: Kokoro, voice: Callable[[], str], speed: Callable[[], float],
+                 use_aec: Callable[[], bool], on_state: Optional[Callable[[bool], None]] = None) -> None:
+        self.tts = tts
+        self._voice, self._speed, self._use_aec = voice, speed, use_aec
+        self._on_state = on_state
+        self._lock = threading.Lock()
+        self._q: Optional[queue.Queue] = None
+        self._player: Optional[Player] = None
+        self._thread: Optional[threading.Thread] = None
+        self._stop = threading.Event()
+        self._pending = ""
+        self.speaking = threading.Event()
+
+    # ------------------------------------------------------------ input
+    def feed(self, text_delta: str) -> None:
+        """Add streamed text; speak whatever sentences are now complete."""
+        self._pending += text_delta
+        parts = _SENTENCE_END.split(self._pending)
+        if len(parts) <= 1:
+            # No sentence end yet. Long clause? Speak up to the last comma.
+            if len(self._pending) > 160:
+                m = list(re.finditer(r"[,;:—]\s", self._pending))
+                if m and m[-1].end() > _CLAUSE_MIN:
+                    head, self._pending = self._pending[:m[-1].end()], self._pending[m[-1].end():]
+                    self._say(head)
+            return
+        *done, rest = parts
+        self._pending = rest
+        for s in done:
+            self._say(s)
+
+    def flush(self) -> None:
+        if self._pending.strip():
+            self._say(self._pending)
+        self._pending = ""
+        with self._lock:
+            if self._q is not None:
+                self._q.put(None)         # end of this utterance's stream
+
+    def say(self, text: str) -> None:
+        """Whole text, now."""
+        self._pending = ""
+        for s in _SENTENCE_END.split(text):
+            self._say(s)
+        self.flush()
+
+    def _say(self, sentence: str) -> None:
+        s = clean_for_speech(sentence)
+        if not s or not re.search(r"[A-Za-z0-9]", s):
+            return
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._start_locked()
+            self._q.put(s)
+
+    # ------------------------------------------------------------ control
+    def stop(self) -> bool:
+        """Cut everything, now."""
+        self._pending = ""
+        with self._lock:
+            was = self._thread is not None and self._thread.is_alive()
+            self._stop.set()
+            if self._player is not None:
+                self._player.stop()
+            q = self._q
+        if q is not None:
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            q.put(None)
+        t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=10)
+        return was
+
+    def wait(self, timeout: Optional[float] = None) -> None:
+        t = self._thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout)
+
+    # ------------------------------------------------------------ worker
+    def _start_locked(self) -> None:
+        self._stop = threading.Event()
+        self._q = queue.Queue()
+        self._thread = threading.Thread(target=self._run, args=(self._q, self._stop),
+                                        name="speaker", daemon=True)
+        self._thread.start()
+
+    def _run(self, q: "queue.Queue", stop: threading.Event) -> None:
+        player = Player(self._use_aec())
+        try:
+            player.open()
+        except Exception as exc:
+            log.error("player: %s", exc)
+            return
+        with self._lock:
+            self._player = player
+        self.speaking.set()
+        if self._on_state:
+            self._on_state(True)
+        try:
+            while not stop.is_set():
+                try:
+                    item = q.get(timeout=0.3)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    # utterance ended; keep the player open briefly for the next one
+                    try:
+                        nxt = q.get(timeout=1.5)
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        break
+                    item = nxt
+                try:
+                    for audio in self.tts.synth(item, self._voice(), self._speed()):
+                        if stop.is_set() or not player.write(to_pcm16(audio)):
+                            return
+                except SpeechError as exc:
+                    log.error("tts: %s", exc)
+            if not stop.is_set():
+                player.close()
+        finally:
+            player.stop()
+            self.speaking.clear()
+            if self._on_state:
+                self._on_state(False)
+            with self._lock:
+                if self._player is player:
+                    self._player = None

@@ -1,0 +1,13 @@
+# GPU stack — same torch build as ~/AI/local-ai/.venv-tts (Blackwell needs cu130)
+--extra-index-url https://download.pytorch.org/whl/cu130
+torch==2.14.0
+kokoro==0.9.4
+faster-whisper>=1.1.0
+silero-vad>=5.1
+numpy
+soundfile
+evdev
+jeepney
+httpx
+nvidia-cublas-cu12
+nvidia-cudnn-cu12
