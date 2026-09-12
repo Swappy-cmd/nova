@@ -1,0 +1,85 @@
+"""Configuration: one JSON file, sensible defaults, no surprises."""
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, asdict, field
+from pathlib import Path
+from typing import List
+
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "companion"
+# COMPANION_CONFIG lets the self-test run on a throwaway copy of the settings.
+CONFIG_FILE = Path(os.environ["COMPANION_CONFIG"]) if os.environ.get("COMPANION_CONFIG") else CONFIG_DIR / "config.json"
+DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "companion"
+RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "companion"
+SOCKET = RUNTIME_DIR / "control.sock"
+PIDFILE = RUNTIME_DIR / "daemon.pid"
+LOGFILE = DATA_DIR / "daemon.log"
+# COMPANION_DB lets the self-test run against a scratch database.
+DB = Path(os.environ["COMPANION_DB"]) if os.environ.get("COMPANION_DB") else DATA_DIR / "memory.sqlite3"
+
+
+@dataclass
+class Config:
+    name: str = "Nova"                 # how the assistant refers to itself
+    style: str = ""                    # tone/personality instructions the user has asked for (set by voice: "talk more casually")
+    hold_reply: str = "Okay."          # what Nova says to "give me a second" (it then waits to be addressed by name)
+    barge_in: bool = True              # let the user interrupt Nova by talking over it
+    barge_in_ms: int = 800             # how long you must be talking before Nova stops (then it checks it was words)
+    user_name: str = ""                # filled in by the user, or learned
+    model: str = "qwen3.5:9b"          # chat + tools + vision
+    vision_model: str = ""             # empty = use `model` (it has vision)
+    video_model: str = ""              # scene-writing model for study videos; empty = Local AI's default (27B, better code)
+    embed_model: str = "qwen3-embedding:0.6b"
+    ollama: str = "http://127.0.0.1:11434"
+    keep_alive: str = "30m"            # how long Ollama keeps the model loaded while running
+    idle_unload_minutes: float = 20.0  # release whisper/kokoro (and the LLM) after this much silence; reload on demand
+    think: bool = False                # reasoning mode (slower, better for hard questions)
+    voice: str = "af_heart"
+    speed: float = 1.05
+    whisper_model: str = "large-v3-turbo"
+    language: str = "en"
+    listen_mode: str = "always"        # always | name  (name: must start with the assistant's name)
+    start_muted: bool = False
+    mic: str = "auto"                  # "auto" = system default microphone, or a PipeWire source name
+    noise_suppression: bool = True     # WebRTC noise suppression in the processed mic chain
+    auto_gain: bool = True             # WebRTC automatic gain control
+    vad_threshold: float = 0.55        # 0.3 = sensitive, 0.8 = only clear speech
+    silence_ms: int = 900              # pause that ends a finished-sounding sentence
+    max_pause_ms: int = 2000           # pause that ends an unfinished-sounding one
+    min_speech_ms: int = 400
+    echo_cancel: bool = True           # load PipeWire echo-cancel so it can hear you while talking
+    freeze_seconds: float = 5.0        # after user input, pause automation this long
+    max_history_turns: int = 30        # turns kept in the live context
+    memory_top_k: int = 8
+    screen_feed_idle_s: float = 600.0  # close the live screen feed (and GNOME's sharing indicator) after this idle time
+    notify: bool = True
+    greet: bool = True                 # say a short line when started (proves audio works)
+    allow_shell: bool = True           # run_command tool
+    allow_control: bool = True         # keyboard/mouse tools
+    web_search: bool = True
+
+    @classmethod
+    def load(cls) -> "Config":
+        cfg = cls()
+        if CONFIG_FILE.exists():
+            try:
+                data = json.loads(CONFIG_FILE.read_text())
+                for k, v in data.items():
+                    if hasattr(cfg, k):
+                        setattr(cfg, k, v)
+            except (OSError, ValueError):
+                pass
+        return cfg
+
+    def save(self) -> None:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        CONFIG_FILE.write_text(json.dumps(asdict(self), indent=2) + "\n")
+
+
+BACKUP_FILE = CONFIG_DIR / "config.saved.json"
+
+
+def ensure_dirs() -> None:
+    for d in (CONFIG_DIR, DATA_DIR, RUNTIME_DIR):
+        d.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,1067 @@
+"""The resident process. Started by `companion start`, stopped by
+`companion stop`, and between those two it:
+
+  - listens on the microphone (VAD -> whisper), unless muted
+  - answers with the model, speaking sentence by sentence while it thinks
+  - runs tools (memory, reminders, screen, keyboard/mouse, web)
+  - fires reminders on time
+  - takes commands on a Unix socket (mute, say, ask, status, quit)
+
+On stop it releases *everything*: speech models, the Ollama model, the
+echo-cancel module, the virtual input devices. Nothing stays in VRAM or RAM.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import os
+import re
+import signal
+import socket
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+
+from . import __version__, tools
+from .activity import Activity
+from .audio import EchoCancel, Mic, FRAME_BYTES, FRAME_MS, set_mic_mute
+from .config import Config, CONFIG_DIR, DB, LOGFILE, PIDFILE, RUNTIME_DIR, SOCKET, ensure_dirs
+from .control import ControlError, Devices, Guard
+from .llm import LlmError, Ollama
+from .memory import Memory
+from .screen import LiveScreen, ScreenError, as_base64_png, display_off, mean_brightness, screenshot
+from .speaker import Speaker
+from .state import State
+from .macros import Macros
+from .speech import Speech, pcm16_to_float
+from .videos import Jobs as VideoJobs
+
+log = logging.getLogger("companion.daemon")
+
+# Whisper invents these on silence/noise. Short transcripts matching them are dropped.
+_HALLUCINATIONS = {"thank you", "thanks", "you", "bye", "thank you for watching", "subscribe", "thanks for watching",
+                   "the end", "so", "hmm", "oh", "uh", "um", "okay", "ok", "allah", "amen", "subtitles by",
+                   "amara org", "www", "please subscribe", "like and subscribe", "music", "applause", "laughter",
+                   "i", "a", "the", "and", "yeah", "bye bye", "see you", "goodbye", "silence", "foreign"}
+_UNFINISHED = re.compile(r"\b(and|but|so|or|because|then|if|when|which|that|to|with|for|of|the|a|an|my|is|are|i|i'm|"
+                         r"like|um|uh|also|plus|hmm)\W*$", re.I)
+
+
+def looks_finished(text: str) -> bool:
+    """Would a listener think the sentence is over? Ends with . ? ! and not
+    on a dangling word, or is long enough that we should not wait."""
+    t = text.strip()
+    if not t:
+        return False
+    if _UNFINISHED.search(t):
+        return False
+    return t[-1] in ".?!" or len(t.split()) > 25
+_FLAG = re.compile(r"^\W*(?:(?:hey |ok |okay )?\w+[,!]?\s+)?(that('s| was| is) (wrong|not right|not what i (asked|meant|wanted))|"
+                   r"wrong (tool|file|answer)|you (didn't|did not) (do|actually do) (that|it)|flag (that|this|it))\b", re.I)
+FLAGGED = Path.home() / "AI" / "companion" / "logs" / "flagged.md"
+_HOLD = re.compile(r"^\W*(?:(?:hey |ok |okay )?\w+[,!]?\s+)?(give me (a|one|two|five) (sec|second|seconds|moment|minute|minutes|min)|"
+                   r"hold on|hang on|wait a (sec|second|moment|minute|bit)|one (sec|second|moment|minute)|just a (sec|second|moment|minute)|"
+                   r"be right back|brb|don't (listen|respond|answer) for a (bit|while|moment)|hold that thought)\b", re.I)
+_RESUME = re.compile(r"^\W*(i'?m back|okay|ok|resume|continue|i'?m here|carry on|go on|back)\W*$", re.I)
+_STOP = re.compile(r"^\W*(?:(?:hey |ok |okay )?\w+[,!]?\s+)?(stop|stop it|halt|shut up|quiet|enough|cancel that|wait)\b\W*$", re.I)
+_YES = re.compile(r"^\W*(yes|yeah|yep|yup|sure|go ahead|do it|confirm|ok|okay|please do)\b", re.I)
+_NO = re.compile(r"^\W*(no|nope|don't|do not|cancel|stop|never mind|nevermind)\b", re.I)
+_NOTIFY_ID = RUNTIME_DIR / "notify.id"
+# What the user asked for implies a tool. If the turn ends without that tool
+# having been called, the model narrated instead of acting - nudge it once.
+_INTENT_TOOLS = [
+    (re.compile(r"\b(make|create|generate|turn .{0,40} into|do)\b.{0,60}\b(video|animation)\b|\b(video|animation)\b.{0,40}\b(from|of|about)\b", re.I | re.S),
+     {"make_study_video"}),
+    (re.compile(r"\bremind (me|us)\b|\bset (a|an) (reminder|alarm)\b", re.I), {"set_reminder"}),
+    (re.compile(r"\b(remember|don't forget|keep in mind|note down|write down|save (a|this|that) note)\b", re.I),
+     {"remember", "save_note"}),
+    (re.compile(r"\b(search|google|look up|find out)\b", re.I), {"web_search", "fetch_page"}),
+    (re.compile(r"\b(open|launch|start)\b.{0,30}\b(app|browser|firefox|terminal|files|settings|editor)\b", re.I),
+     {"open_app"}),
+    (re.compile(r"\b(look at|check|read|see)\b.{0,20}\bscreen\b|\bwhat('s| is) on (my|the) screen\b", re.I),
+     {"look_at_screen"}),
+    (re.compile(r"\b(i(?:'m| am) (now )?(working on|doing|starting|focus(ing|ed) on|stuck on|waiting (for|on)|done with|finished with)|"
+                r"i (just )?(started|finished|completed|submitted|gave up on)|note where (i|we) left off|(add|put) (this|that|it) to my (tasks|priorities|list))\b", re.I),
+     {"update_state"}),
+    # A file referred to by description must be located with a file tool, not asked about.
+    (re.compile(r"\b(my|the|that|this) (\w+ ){0,2}(notes?|file|report|document|essay|assignment|pdf|sheet|slides?|readme)\b", re.I),
+     {"find_files", "read_file", "read_aloud", "list_files", "make_study_video"}),
+    (re.compile(r"\b(talk|speak|sound|be|act|answer|reply) (more|less|like|as|in a|a bit|with)\b|\bcall me\b|\bchange your (tone|voice style|personality|attitude)\b|"
+                r"\b(shorter|longer) (answers|replies)\b|\bfrom now on\b", re.I),
+     {"set_style", "reset_style"}),
+    (re.compile(r"\b(normal|default|usual) (tone|self|personality|style)\b|\breset your (tone|style|personality)\b", re.I),
+     {"reset_style"}),
+    (re.compile(r"\b(switch|change|use|swap) (to )?(a |the )?(smarter|bigger|faster|smaller|better|different|other|\d+b) (model|brain|ai)\b|"
+                r"\b(switch|change|swap) (your )?model\b|\bwhich models? (do you have|are installed|can you use)\b", re.I),
+     {"set_model", "list_models"}),
+    (re.compile(r"\b(narrate|read (\w+ ){0,3}(out loud|aloud|to me|word (by|for) word|in full|entirely|verbatim)|"
+                r"read (the|this|that) (whole|entire|full))\b", re.I),
+     {"read_aloud"}),
+]
+
+
+_FILE_KEY = [
+    re.compile(r"""(?:called|named|titled)\s+["'“]?([A-Za-z0-9][\w.\- ]{1,40}?)["'”]?(?=[\s.,;!?]|$)""", re.I),
+    re.compile(r"""["'“]([^"'”]{2,40})["'”]"""),
+    re.compile(r"\b(?:my|the|that|this)\s+((?:[\w\-]+\s){0,2}?[\w\-]+)\s+(?:notes?|file|report|document|essay|assignment|pdf|sheet|slides?|zip|archive|folder)\b", re.I),
+    re.compile(r"\bfind\s+(?:me\s+)?(?:the\s+|my\s+|a\s+)?([\w\-]{3,})", re.I),
+]
+_KEY_STOP = {"file", "files", "notes", "note", "report", "document", "it", "that", "this", "my", "the", "a", "an",
+             "some", "any", "zip", "tar", "folder", "download", "downloaded", "thing", "one"}
+
+
+def guess_file_keyword(text: str) -> str:
+    """The word most likely to be (part of) the file name in a request."""
+    for rx in _FILE_KEY:
+        m = rx.search(text)
+        if m:
+            words = [w for w in re.split(r"\s+", m.group(1).strip(" .,'\"")) if w.lower() not in _KEY_STOP]
+            if words:
+                return " ".join(words[:3])
+    return ""
+
+
+def _repeat_of(name: str, args: dict, executed: list) -> bool:
+    for n, a in executed:
+        if n != name:
+            continue
+        if name == "type_text":
+            t1, t2 = str(args.get("text", "")).strip().lower(), str(a.get("text", "")).strip().lower()
+            if t1 and t2 and (t1 in t2 or t2 in t1):
+                return True
+        elif a == args:
+            return True
+    return False
+
+
+def _missing_tools(user_text: str, called: set) -> set:
+    missing = set()
+    for rx, names in _INTENT_TOOLS:
+        if rx.search(user_text) and not (names & called):
+            missing |= names
+    return missing
+
+
+def notify(cfg: Config, title: str, body: str = "", ms: int = 3000) -> None:
+    """One bubble, replaced in place, so status changes never pile up."""
+    if not cfg.notify:
+        return
+    try:
+        prev = _NOTIFY_ID.read_text().strip() if _NOTIFY_ID.exists() else "0"
+        r = subprocess.run(["notify-send", "-a", cfg.name, "-t", str(ms), "-p", "-r", prev or "0", title, body],
+                           capture_output=True, text=True, timeout=5)
+        if r.stdout.strip().isdigit():
+            _NOTIFY_ID.write_text(r.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+class Daemon:
+    def __init__(self, cfg: Optional[Config] = None) -> None:
+        ensure_dirs()
+        self.cfg = cfg or Config.load()
+        self.started = time.time()
+        self._quit = threading.Event()
+        self.muted = self.cfg.start_muted
+        self.activity = Activity()
+        self.guard = Guard(self.activity, lambda: self.cfg.freeze_seconds, self._on_freeze)
+        self.screen = LiveScreen(idle_s=self.cfg.screen_feed_idle_s, log=log)
+        self.devices = Devices(self.activity, desktop=self.screen)
+        self.aec = EchoCancel()
+        self.llm = Ollama(self.cfg.ollama, self.cfg.model, self.cfg.keep_alive)
+        self.memory = Memory(DB, self.cfg.ollama, self.cfg.embed_model)
+        self.speech = Speech(self.cfg.whisper_model, self.cfg.language, self.cfg.voice, self.cfg.vad_threshold)
+        self.speaker = Speaker(self.speech.tts, lambda: self.cfg.voice, lambda: self.cfg.speed,
+                               lambda: self.aec.active)
+        self.videos = VideoJobs(self._announce)
+        self.cstate = State()          # current-state.md (what Ab is working on)
+        self.macros = Macros()         # voice shortcuts, run without the model
+        self.history: List[dict] = []
+        self.last_tools: List[dict] = []
+        self.last_turn: Dict[str, Any] = {}
+        self.last_exchange = 0.0
+        self.last_activity = time.time()
+        self.resting = False
+        self.hold = False                # "give me a second": listen, but act only when addressed by name
+        self._turn_lock = threading.Lock()
+        self._gen_stop = threading.Event()
+        self._confirm: Optional[Dict[str, Any]] = None
+        self._last_shot: Optional[tuple] = None      # (w, h) of the last screenshot given to the model
+        self.state = "starting"
+        self._threads: List[threading.Thread] = []
+
+    # ------------------------------------------------------------ lifecycle
+    def start(self) -> None:
+        os.chdir(Path.home())
+        PIDFILE.write_text(str(os.getpid()))
+        if not self.llm.alive():
+            raise RuntimeError(f"Ollama is not reachable at {self.cfg.ollama}")
+        notify(self.cfg, f"{self.cfg.name} is waking up", "loading speech models...")
+        timings = self.speech.load()
+        if self.cfg.echo_cancel:
+            master = None if self.cfg.mic in ("", "auto") else self.cfg.mic
+            self.aec.load(source_master=master, noise_suppression=self.cfg.noise_suppression,
+                          auto_gain=self.cfg.auto_gain)
+        if self.cfg.allow_control:
+            try:
+                self.devices.open()
+            except Exception as exc:
+                log.warning("input devices unavailable: %s", exc)
+                self.cfg.allow_control = False
+        threading.Thread(target=self.llm.warm, name="warm-llm", daemon=True).start()
+        self._catch_up_summaries()
+        set_mic_mute(self.muted)
+        self.state = "muted" if self.muted else "listening"
+        for target, name in ((self._listen_loop, "listener"), (self._reminder_loop, "reminders"),
+                             (self._socket_loop, "control"), (self._idle_loop, "idle")):
+            t = threading.Thread(target=target, name=name, daemon=True)
+            t.start()
+            self._threads.append(t)
+        log.info("ready in %.1fs (%s)", time.time() - self.started, timings)
+        if self.cfg.greet and not self.muted:
+            n = len(self.memory.pending_reminders())
+            self.speaker.say(f"{self.cfg.name} here." + (f" You have {n} reminder{'s' if n != 1 else ''} pending." if n else ""))
+        notify(self.cfg, f"{self.cfg.name} is listening" if not self.muted else f"{self.cfg.name} is muted",
+               "say something, or press the mute hotkey")
+
+    def run_forever(self) -> None:
+        signal.signal(signal.SIGTERM, lambda *_: self._quit.set())
+        signal.signal(signal.SIGINT, lambda *_: self._quit.set())
+        self.start()
+        try:
+            while not self._quit.is_set():
+                self._quit.wait(1.0)
+        finally:
+            self.shutdown()
+
+    def shutdown(self) -> None:
+        log.info("shutting down")
+        self.state = "stopping"
+        self._quit.set()
+        self._gen_stop.set()
+        self.speaker.stop()
+        try:
+            self._summarise_current_session()
+        except Exception as exc:
+            log.warning("session summary skipped: %s", exc)
+        self.speech.release()
+        self.llm.unload()
+        try:
+            self.llm.unload(self.cfg.embed_model)
+        except Exception:
+            pass
+        self.aec.unload()
+        self.screen.stop()
+        set_mic_mute(False)
+        self.devices.close()
+        for p in (SOCKET, PIDFILE):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        notify(self.cfg, f"{self.cfg.name} has stopped", "everything unloaded")
+        log.info("stopped")
+
+    # ------------------------------------------------------------ state
+    def set_muted(self, muted: bool) -> None:
+        self.muted = muted
+        set_mic_mute(muted)
+        self.state = "muted" if muted else "listening"
+        notify(self.cfg, f"{self.cfg.name}: {'muted' if muted else 'listening'}",
+               "" if muted else "microphone is live", 2500)
+        log.info("microphone %s", "muted" if muted else "unmuted")
+
+    def _on_freeze(self, frozen: bool) -> None:
+        if frozen:
+            notify(self.cfg, f"{self.cfg.name}: paused", "you're using the computer - I'll wait", 2000)
+
+    def status(self) -> dict:
+        return {"version": __version__, "state": self.state, "muted": self.muted, "resting": self.resting, "hold": self.hold,
+                "idle_s": int(time.time() - self.last_activity),
+                "speaking": self.speaker.speaking.is_set(), "model": self.cfg.model,
+                "voice": self.cfg.voice, "listen_mode": self.cfg.listen_mode,
+                "echo_cancel": self.aec.active, "control": self.cfg.allow_control,
+                "uptime_s": int(time.time() - self.started), "history_turns": len(self.history) // 2,
+                "memory": self.memory.stats(), "pid": os.getpid()}
+
+    # ------------------------------------------------------------ listening
+    def _listen_loop(self) -> None:
+        mic = Mic(use_aec=self.aec.active)
+        try:
+            mic.open()
+        except Exception as exc:
+            log.error("microphone unavailable: %s", exc)
+            self.state = "no-mic"
+            return
+        vad = self.speech.vad
+        pre: List[bytes] = []
+        buf: List[bytes] = []
+        in_speech = False
+        speech_ms = silence_ms = 0
+        pre_frames = max(1, 400 // FRAME_MS)
+        checked_at = 0            # silence_ms at which we last transcribed this utterance
+        partial = ""
+        barge_checked = False
+        try:
+            for frame in mic.frames():
+                if self._quit.is_set():
+                    break
+                if self.muted:
+                    in_speech = False; buf = []; pre = []
+                    continue
+                talking = vad.is_speech(frame)
+                if not in_speech:
+                    pre.append(frame)
+                    if len(pre) > pre_frames:
+                        pre.pop(0)
+                    if talking:
+                        in_speech = True
+                        buf = list(pre); speech_ms = FRAME_MS; silence_ms = 0; checked_at = 0; partial = ""
+                        barge_checked = False
+                    continue
+                buf.append(frame)
+                if talking:
+                    speech_ms += FRAME_MS; silence_ms = 0
+                    # Barge-in: only for real speech, not a cough or a door. After
+                    # 0.8 s of sound, transcribe what we have; interrupt only if it
+                    # is at least two confident words.
+                    if (self.cfg.barge_in and self.speaker.speaking.is_set() and self.aec.active
+                            and speech_ms >= self.cfg.barge_in_ms and not barge_checked):
+                        barge_checked = True
+                        try:
+                            t, nsp, lp = self.speech.stt.transcribe_scored(pcm16_to_float(b"".join(buf)))
+                        except Exception:
+                            t, nsp, lp = "", 1.0, -9.0
+                        w = re.sub(r"[^a-z' ]", "", t.lower()).split()
+                        if len(w) >= 2 and nsp < 0.5 and lp > -1.0 and " ".join(w) not in _HALLUCINATIONS:
+                            log.info("barge-in: user is talking over me (%s)", t[:60])
+                            self._interrupt()
+                        else:
+                            log.info("ignored noise while speaking (%r)", t[:40])
+                else:
+                    silence_ms += FRAME_MS
+                # Decide whether the utterance is over. At `silence_ms` we look at
+                # what was said so far: a finished-sounding sentence is dispatched
+                # right away; an unfinished one ("...and then") gets until
+                # `max_pause_ms` for the rest to arrive.
+                done = False
+                if speech_ms > 60_000 or silence_ms >= self.cfg.max_pause_ms:
+                    done = True
+                elif silence_ms >= self.cfg.silence_ms and checked_at == 0 and speech_ms >= self.cfg.min_speech_ms:
+                    checked_at = silence_ms
+                    if not self.speaker.speaking.is_set() or self.aec.active:
+                        try:
+                            self._touch(); self._ensure_loaded()
+                            partial, nsp, lp = self.speech.stt.transcribe_scored(pcm16_to_float(b"".join(buf)))
+                        except Exception as exc:
+                            log.warning("early transcription failed: %s", exc); partial = ""
+                        done = looks_finished(partial)
+                if done:
+                    in_speech = False
+                    vad.reset()
+                    if speech_ms >= self.cfg.min_speech_ms:
+                        if self.speaker.speaking.is_set() and not self.aec.active:
+                            buf = []; continue        # we heard ourselves
+                        audio = pcm16_to_float(b"".join(buf))
+                        threading.Thread(target=self._on_audio, args=(audio,), daemon=True).start()
+                    buf = []; pre = []; checked_at = 0; partial = ""
+        finally:
+            mic.close()
+
+    def _on_audio(self, audio: np.ndarray) -> None:
+        t0 = time.monotonic()
+        self._touch()
+        self._ensure_loaded()
+        try:
+            text, nsp, lp = self.speech.stt.transcribe_scored(audio)
+        except Exception as exc:
+            log.error("transcription failed: %s", exc)
+            return
+        norm = re.sub(r"[^a-z' ]", "", text.lower()).strip()
+        words = norm.split()
+        if not norm or (len(words) <= 3 and norm in _HALLUCINATIONS):
+            return
+        # Whisper's own confidence: nonsense on noise has a high no-speech
+        # probability and a poor log-probability. Short outputs get a stricter bar.
+        if nsp > 0.7 or lp < -1.3 or (len(words) <= 2 and (nsp > 0.4 or lp < -0.8)):
+            log.info("dropped low-confidence transcript (no_speech %.2f, logprob %.2f): %s", nsp, lp, text)
+            return
+        log.info("heard (%.2fs, %.1fs audio): %s", time.monotonic() - t0, len(audio) / 16000, text)
+        self.on_utterance(text, source="voice")
+
+    def _interrupt(self) -> None:
+        self._gen_stop.set()
+        self.speaker.stop()
+
+    # ------------------------------------------------------------ the turn
+    def _addressed(self, text: str) -> Optional[str]:
+        """If the text starts with Nova's name (tolerating whisper's spelling), return the rest."""
+        name = self.cfg.name.lower()
+        fuzzy = "".join(f"[{c}\\w]" if i else c for i, c in enumerate(name)) if len(name) > 2 else re.escape(name)
+        m = re.match(rf"^\W*(hey|hi|ok|okay|yo)?\W*(?:{re.escape(name)}|{fuzzy})\b\W*", text, re.I)
+        return text[m.end():].strip() if m else None
+
+    def on_utterance(self, text: str, source: str = "voice") -> Optional[str]:
+        # "Give me a second": acknowledge, then ignore speech until addressed by name.
+        if source == "voice" and self.hold:
+            rest = self._addressed(text)
+            if rest is None:
+                log.info("on hold, ignored: %s", text[:80])
+                return None
+            self.hold = False
+            self.state = "muted" if self.muted else "listening"
+            log.info("hold released")
+            notify(self.cfg, f"{self.cfg.name}: listening again", "", 2000)
+            if not rest or _RESUME.match(rest):
+                self.speaker.say("I'm here.")
+                return "resumed"
+            text = rest
+        elif source == "voice" and _HOLD.match(text) and not self.hold:
+            self.hold = True
+            self.state = "on hold"
+            log.info("on hold until addressed by name")
+            if self.speaker.speaking.is_set():
+                self._interrupt()
+            self.speaker.say(self.cfg.hold_reply)
+            notify(self.cfg, f"{self.cfg.name}: on hold", f"say '{self.cfg.name}, ...' to continue", 4000)
+            return "on hold"
+        elif source == "text" and self.hold:
+            self.hold = False            # typing to it counts as addressing it
+            self.state = "muted" if self.muted else "listening"
+        # "Stop" is handled here, before the model, so it works mid-automation.
+        if _STOP.match(text) and (self.speaker.speaking.is_set() or self.state.startswith("tool") or self.guard.frozen):
+            log.info("stop word heard")
+            self.guard.abort.set()
+            self._interrupt()
+            return "stopped"
+        # "That was wrong" - record the previous turn for the test suite, no model involved.
+        if _FLAG.match(text) and self.last_turn:
+            self.flag_last_turn(text)
+            self.speaker.say("Noted, I've flagged that.")
+            return "flagged"
+        # Voice shortcuts: fixed phrase -> fixed actions, no model.
+        hit = self.macros.match(text) if not (self._confirm and self._confirm.get("answer") is None) else None
+        if hit:
+            phrase, actions = hit
+            log.info("shortcut '%s' -> %s", phrase, " ; ".join(actions))
+            self._touch()
+            if self.speaker.speaking.is_set():
+                self._interrupt()
+            threading.Thread(target=self.run_actions, args=(actions,), daemon=True).start()
+            return f"shortcut: {phrase}"
+        # A pending confirmation eats the next thing the user says.
+        if self._confirm is not None and self._confirm.get("answer") is None:
+            if _YES.match(text):
+                self._confirm["answer"] = True; self._confirm["event"].set(); return "confirmed"
+            if _NO.match(text):
+                self._confirm["answer"] = False; self._confirm["event"].set(); return "declined"
+        if source == "voice" and self.cfg.listen_mode == "name":
+            rest = self._addressed(text)
+            recent = time.time() - self.last_exchange < 45
+            if rest is not None:
+                text = rest or "yes?"
+            elif not recent:
+                return None
+        if self.speaker.speaking.is_set():
+            self._interrupt()
+        self._touch()
+        self._ensure_loaded()
+        with self._turn_lock:
+            log.info("%s: %s", "typed" if source == "text" else "heard", text) if source == "text" else None
+            return self._turn(text)
+
+    def _system_prompt(self, user_text: str) -> str:
+        now = dt.datetime.now()
+        facts = self.memory.recall(user_text, k=self.cfg.memory_top_k)
+        profile = self.memory.profile_facts()
+        sessions = self.memory.related_sessions(user_text, k=2)
+        lines = [
+            f"You are {self.cfg.name}, a warm, grounded, plain-spoken personal companion running locally on "
+            f"{self.cfg.user_name or 'the user'}'s laptop. You are talking out loud: keep replies short and natural "
+            f"(one to four sentences unless asked for detail), no markdown, no bullet lists, no emojis, no headings. "
+            f"Say numbers and times the way a person would. Ask one question at a time.",
+            "RULE: you have tools. Never say you will do, are doing, or have done something (a reminder, a note, "
+            "a video, a search, opening an app, looking at the screen) without actually calling the tool for it. "
+            "Call the tool first; speak after you have its result.",
+            f"The user is a college student living alone. Be practically helpful with studies, deadlines, meals, "
+            f"routines and admin, and kind when they are stressed - acknowledge briefly, then help. Never lecture.",
+            "The user may change how you talk at any time - tone, mood, nicknames, character, verbosity. When asked, "
+            "call `set_style` and then talk that way; `reset_style` undoes it. This is their assistant to shape; "
+            "never refuse a style change." + (f"\nCURRENT STYLE (follow this): {self.cfg.style}" if self.cfg.style else ""),
+            f"Now: {now:%A %d %B %Y, %H:%M} (local time). Use this for every date calculation.",
+            "You have three kinds of memory. PROFILE (who the user is; shown below, never changes by itself). "
+            "CURRENT STATE (what is going on now: working on, priorities, active tasks, waiting on, recent events; "
+            "shown below) - keep it accurate with `update_state` whenever the user says what they are doing, starts "
+            "or finishes something, mentions a deadline or blocker, or says where they left off. "
+            "LONG-TERM FACTS (durable things: names, dates, preferences) - save with `remember`, search with `recall`. "
+            "Set reminders with `set_reminder` when asked or when it would obviously help. Confirm briefly what you "
+            "saved or scheduled.",
+            "When asked to narrate, read out, or hear a file, call `read_aloud` (it reads verbatim); `read_file` is "
+            "only for when you need the contents yourself. To find a file whose location you are not sure of, call `find_files` with part of its name "
+            "(it searches every subfolder, ignoring case); `list_files` only shows one folder. Never use run_command "
+            "to look for files. "
+            "You can look at the screen (`look_at_screen`), type, click and scroll, open apps, search the web, "
+            "and run commands the user confirms. HOW TO DO TASKS ON THE COMPUTER: think the whole method through "
+            "first. For anything that needs more than one keyboard/mouse step, say the plan in ONE sentence - "
+            "which app and what you will do - and ask 'go ahead?'. If a choice matters (which browser, which file), "
+            "ask once, then store the answer (`set_app_alias`, or `remember` with kind preference) so you never ask "
+            "again. Once confirmed, do all the steps without narrating each one; look at the screen between steps "
+            "to check; report only the result or a problem. If the user starts using the mouse or keyboard you "
+            "pause automatically. Single-step requests ('open ZapZap', 'press enter') need no plan - just do them.",
+        ]
+        about = CONFIG_DIR / "about-me.md"
+        if about.exists():
+            try:
+                lines.append("About the user, in their own words (always applies):\n" + about.read_text().strip())
+            except OSError:
+                pass
+        if profile:
+            lines.append("About the user: " + " ".join(profile))
+        lines.append("Current state (as of now):\n" + self.cstate.as_prompt())
+        if facts:
+            lines.append("Relevant memories:\n" + "\n".join(f"- {f['text']}" for f in facts))
+        if sessions:
+            lines.append("Related past conversations:\n" + "\n".join(
+                f"- {dt.datetime.fromtimestamp(s['started']):%a %d %b}: {s['summary']}" for s in sessions))
+        pending = self.memory.pending_reminders()[:5]
+        if pending:
+            lines.append("Pending reminders: " + "; ".join(
+                f"{dt.datetime.fromtimestamp(r['due']):%a %H:%M} {r['text']}" for r in pending))
+        return "\n\n".join(lines)
+
+    def _turn(self, user_text: str) -> str:
+        self.guard.abort.clear()
+        self._gen_stop = threading.Event()
+        stop = self._gen_stop
+        self.state = "thinking"
+        t_turn = time.monotonic()
+        log.info("phase: thinking")
+        self.memory.log_message("user", user_text)
+        self.history.append({"role": "user", "content": user_text})
+        self.history = self.history[-2 * self.cfg.max_history_turns:]
+        self._compact_history()
+        msgs = [{"role": "system", "content": self._system_prompt(user_text)}] + self.history
+        toolset = tools.offered(self.cfg)
+        reply_parts: List[str] = []
+        called: set = set()
+        executed: List[tuple] = []
+        try:
+            for _round in range(8):
+                pending_calls: List[dict] = []
+                content = ""
+                for chunk in self.llm.chat_stream(msgs, tools=toolset, think=self.cfg.think,
+                                                  stop=stop.is_set):
+                    if "content" in chunk:
+                        if not content:
+                            log.info("phase: speaking")
+                        content += chunk["content"]
+                        self.state = "speaking"
+                        self.speaker.feed(chunk["content"])
+                    if "tool_calls" in chunk:
+                        pending_calls += chunk["tool_calls"]
+                    if "done" in chunk:
+                        log.info("llm done: %s", chunk["done"])
+                if stop.is_set():
+                    break
+                if content:
+                    reply_parts.append(content)
+                if not pending_calls:
+                    break
+                assistant_msg: dict = {"role": "assistant", "content": content, "tool_calls": pending_calls}
+                msgs.append(assistant_msg)
+                self.history.append(assistant_msg)
+                for call in pending_calls:
+                    fn = call.get("function", {})
+                    name, args = fn.get("name", ""), fn.get("arguments", {})
+                    called.add(name)
+                    self.last_tools.append({"name": name, "args": args})
+                    log.info("tool %s(%s)", name, json.dumps(args)[:200])
+                    self.state = f"tool:{name}"
+                    # Small models loop on input tools ("ai settings", "i settings", ...).
+                    # One keyboard action per distinct text per turn.
+                    same = sum(1 for n, _ in executed if n == name)
+                    if name in ("type_text", "press_keys", "click_at") and _repeat_of(name, args, executed):
+                        result = "already done this turn - do not repeat it; tell the user it is done"
+                        log.info("tool %s -> (repeat suppressed)", name)
+                    elif same >= 3 or (name in ("remove_shortcut", "forget", "cancel_reminder", "forget") and same >= 1
+                                       and not re.search(r"\b(all|every|each)\b", user_text, re.I)):
+                        result = ("stop: you have called this tool enough for this request. Do not call any more "
+                                  "tools; answer the user now.")
+                        log.info("tool %s -> (runaway suppressed, %d calls)", name, same)
+                    else:
+                        result = tools.call(self, name, args)
+                        executed.append((name, args))
+                    log.info("tool %s -> %s", name, result[:200].replace("\n", " | "))
+                    tool_msg = {"role": "tool", "content": result, "tool_name": name}
+                    msgs.append(tool_msg)
+                    self.history.append(tool_msg)
+            # Deterministic fallback first: a request that names a file, and no
+            # file tool was called -> run find_files ourselves, hand over the result.
+            missing = _missing_tools(user_text, called) if not stop.is_set() else set()
+            if "find_files" in missing and not ({"find_files", "read_file", "read_aloud", "list_files"} & called):
+                key = guess_file_keyword(user_text)
+                if key:
+                    log.info("model did not search; searching for %r myself", key)
+                    result = tools.call(self, "find_files", {"name": key})
+                    log.info("tool find_files({\"name\": %s}) -> %s", json.dumps(key), result[:200].replace("\n", " | "))
+                    called.add("find_files")
+                    self.last_tools.append({"name": "find_files", "args": {"name": key}})
+                    msgs.append({"role": "assistant", "content": reply_parts[-1] if reply_parts else ""})
+                    msgs.append({"role": "tool", "content": result, "tool_name": "find_files"})
+                    msgs.append({"role": "user", "content": "(system: that is the search result. Continue the user's "
+                                                            "request with it - call the next tool if one is needed.)"})
+                    content = ""
+                    for chunk in self.llm.chat_stream(msgs, tools=toolset, think=self.cfg.think, stop=stop.is_set):
+                        if "content" in chunk:
+                            content += chunk["content"]; self.speaker.feed(chunk["content"])
+                        if "tool_calls" in chunk:
+                            for call in chunk["tool_calls"]:
+                                fn = call.get("function", {})
+                                r2 = tools.call(self, fn.get("name", ""), fn.get("arguments", {}))
+                                log.info("tool %s(%s) -> %s", fn.get("name"), json.dumps(fn.get("arguments", {}))[:120], r2[:200].replace("\n", " | "))
+                                called.add(fn.get("name", ""))
+                                self.last_tools.append({"name": fn.get("name", ""), "args": fn.get("arguments", {})})
+                                msgs.append({"role": "assistant", "content": "", "tool_calls": [call]})
+                                msgs.append({"role": "tool", "content": r2, "tool_name": fn.get("name", "")})
+                    if content:
+                        reply_parts.append(content)
+                    # the file tools are now satisfied; anything else still missing goes through the nudge below
+            # Safety net: the request implies a tool that was never called. Nudge, up to twice.
+            for _attempt in range(2):
+                missing = _missing_tools(user_text, called) if not stop.is_set() else set()
+                if not missing:
+                    break
+                log.info("request implies %s but it was not called - nudging", sorted(missing))
+                msgs.append({"role": "assistant", "content": reply_parts[-1] if reply_parts else ""})
+                msgs.append({"role": "user", "content": f"(system: the user's request needs the tool "
+                                                        f"{' or '.join(sorted(missing))}, which you have NOT called - saying "
+                                                        f"you did it does not do it. Call it now with the right arguments, "
+                                                        f"or say plainly why not.)"})
+                nudged_calls: List[dict] = []
+                content = ""
+                for chunk in self.llm.chat_stream(msgs, tools=toolset, think=self.cfg.think, stop=stop.is_set):
+                    if "tool_calls" in chunk:
+                        nudged_calls += chunk["tool_calls"]
+                    if "content" in chunk:
+                        content += chunk["content"]
+                if not nudged_calls:
+                    # prose again; keep it (so the user hears it) and insist once more
+                    if content:
+                        reply_parts.append(content); self.speaker.feed(content)
+                    continue
+                msgs.append({"role": "assistant", "content": content, "tool_calls": nudged_calls})
+                for call in nudged_calls:
+                    fn = call.get("function", {})
+                    name, args = fn.get("name", ""), fn.get("arguments", {})
+                    result = tools.call(self, name, args)
+                    log.info("tool %s(%s) -> %s", name, json.dumps(args)[:120], result[:200].replace("\n", " | "))
+                    called.add(name)
+                    self.last_tools.append({"name": name, "args": args})
+                    msgs.append({"role": "tool", "content": result, "tool_name": name})
+                content = ""
+                for chunk in self.llm.chat_stream(msgs, tools=toolset, think=self.cfg.think, stop=stop.is_set):
+                    if "content" in chunk:
+                        content += chunk["content"]; self.speaker.feed(chunk["content"])
+                    if "tool_calls" in chunk:
+                        for call in chunk["tool_calls"]:
+                            fn = call.get("function", {})
+                            result = tools.call(self, fn.get("name", ""), fn.get("arguments", {}))
+                            called.add(fn.get("name", ""))
+                            self.last_tools.append({"name": fn.get("name", ""), "args": fn.get("arguments", {})})
+                            msgs.append({"role": "assistant", "content": "", "tool_calls": [call]})
+                            msgs.append({"role": "tool", "content": result, "tool_name": fn.get("name", "")})
+                if content:
+                    reply_parts.append(content)
+        except LlmError as exc:
+            log.error("llm: %s", exc)
+            self.speaker.say("Sorry, I couldn't reach the model. " + str(exc)[:80])
+            reply_parts.append(f"(error: {exc})")
+        except ControlError as exc:
+            self.speaker.say(str(exc))
+            reply_parts.append(str(exc))
+        finally:
+            self.speaker.flush()
+        reply = " ".join(p.strip() for p in reply_parts if p.strip()).strip()
+        if reply:
+            self.history.append({"role": "assistant", "content": reply})
+            self.memory.log_message("assistant", reply)
+            log.info("said: %s", reply.replace("\n", " "))
+        self.last_exchange = time.time()
+        log.info("phase: done in %.1fs, %d tool call(s)", time.monotonic() - t_turn, len(self.last_tools))
+        self.last_turn = {"text": user_text, "tools": [t["name"] for t in self.last_tools], "reply": reply,
+                          "when": dt.datetime.now().strftime("%Y-%m-%d %H:%M")}
+        self.state = "muted" if self.muted else "listening"
+        threading.Thread(target=self._reflect, args=(user_text, reply, set(called)), daemon=True).start()
+        return reply
+
+    def mic_test(self, seconds: float = 5.0) -> dict:
+        """Record from the same processed mic the listener uses, measure it,
+        play it back, transcribe it. For `ai mic test`."""
+        from .audio import Mic, Player, MIC_RATE
+        was_muted = self.muted
+        self.muted = True                      # keep the listener out of it
+        try:
+            m = Mic(use_aec=self.aec.active); m.open()
+            frames = []
+            need = int(seconds * MIC_RATE * 2 / FRAME_BYTES)
+            for frame in m.frames():
+                frames.append(frame)
+                if len(frames) >= need:
+                    break
+            m.close()
+            pcm = b"".join(frames)
+            x = pcm16_to_float(pcm)
+            peak = float(np.max(np.abs(x))) if len(x) else 0.0
+            rms = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
+            self._touch(); self._ensure_loaded()
+            text, nsp, lp = self.speech.stt.transcribe_scored(x)
+            # play it back at 24 kHz by simple resampling (16k -> 24k)
+            idx = (np.arange(int(len(x) * 1.5)) / 1.5).astype(int)
+            idx = idx[idx < len(x)]
+            from .speech import to_pcm16
+            player = Player(use_aec=self.aec.active); player.open(); player.write(to_pcm16(x[idx])); player.close()
+            return {"peak": round(peak, 3), "rms": round(rms, 4), "text": text, "no_speech": round(nsp, 2),
+                    "logprob": round(lp, 2), "seconds": seconds}
+        finally:
+            self.muted = was_muted
+
+    def set_control(self, on: bool) -> str:
+        """Keyboard/mouse control on or off, live."""
+        if on and not self.cfg.allow_control:
+            try:
+                self.devices.open()
+            except Exception as exc:
+                return f"could not enable control: {exc}"
+        if not on and self.cfg.allow_control:
+            self.guard.abort.set()
+            self.devices.close()
+        self.cfg.allow_control = on
+        self.cfg.save()
+        notify(self.cfg, f"{self.cfg.name}: keyboard & mouse {'ON' if on else 'off'}", "", 2500)
+        log.info("keyboard/mouse control %s", "on" if on else "off")
+        return f"keyboard and mouse control {'on' if on else 'off'}"
+
+    def run_actions(self, actions: List[str]) -> str:
+        """Execute shortcut actions in order. Returns a short report."""
+        done = []
+        for a in actions:
+            verb, _, arg = a.strip().partition(" ")
+            verb = verb.lower(); arg = arg.strip()
+            try:
+                if verb == "press":
+                    if not self.cfg.allow_control:
+                        done.append("press skipped: control is off"); continue
+                    self.guard.check(); self.devices.press(arg); done.append(f"pressed {arg}")
+                elif verb == "type":
+                    if not self.cfg.allow_control:
+                        done.append("type skipped: control is off"); continue
+                    self.guard.check(); self.devices.type_text(arg); done.append(f"typed {len(arg)} chars")
+                elif verb == "say":
+                    self.speaker.say(arg); done.append("said")
+                elif verb == "control":
+                    done.append(self.set_control(arg.lower() in ("on", "true", "1")))
+                elif verb == "mute":
+                    self.set_muted(True); done.append("muted")
+                elif verb == "unmute":
+                    self.set_muted(False); done.append("unmuted")
+                elif verb == "open":
+                    done.append(tools.call(self, "open_app", {"target": arg}))
+                elif verb == "config":
+                    key, _, val = arg.partition(" ")
+                    if hasattr(self.cfg, key):
+                        cur = getattr(self.cfg, key)
+                        newv = (val.lower() in ("1", "true", "yes", "on")) if isinstance(cur, bool) else type(cur)(val) if isinstance(cur, (int, float)) else val
+                        if key == "allow_control":
+                            done.append(self.set_control(bool(newv)))
+                        else:
+                            setattr(self.cfg, key, newv); self.cfg.save(); done.append(f"{key}={newv!r} (restart to apply)")
+                    else:
+                        done.append(f"unknown setting {key}")
+                elif verb == "ask":
+                    threading.Thread(target=self.on_utterance, args=(arg, "text"), daemon=True).start(); done.append("asked")
+                elif verb == "wait":
+                    time.sleep(float(arg or 1)); done.append("waited")
+                else:
+                    done.append(f"unknown action {verb}")
+            except ControlError as exc:
+                done.append(str(exc)); break
+            except Exception as exc:
+                done.append(f"{verb} failed: {exc}")
+        log.info("shortcut result: %s", " | ".join(done))
+        return " | ".join(done)
+
+    def flag_last_turn(self, note: str = "") -> str:
+        """Append the previous exchange to logs/flagged.md - raw material for `ai test` cases."""
+        t = self.last_turn
+        if not t:
+            return "nothing to flag yet"
+        FLAGGED.parent.mkdir(parents=True, exist_ok=True)
+        with open(FLAGGED, "a") as f:
+            f.write(f"## {t['when']}  {note.strip()}\n"
+                    f"- said:  {t['text']}\n"
+                    f"- tools: {', '.join(t['tools']) or 'none'}\n"
+                    f"- reply: {t['reply'][:400]}\n\n")
+        log.info("flagged: %s | tools=%s", t["text"][:80], t["tools"])
+        return f"flagged in {FLAGGED}"
+
+    # ------------------------------------------------------------ tool context helpers
+    def _announce(self, text: str) -> None:
+        """Something finished in the background: say it, show it, keep it in context."""
+        log.info("announce: %s", text)
+        notify(self.cfg, self.cfg.name, text, 15000)
+        try:
+            self.speaker.say(text)
+        except Exception as exc:
+            log.warning("could not speak: %s", exc)
+        self.history.append({"role": "assistant", "content": text})
+
+    def confirm(self, question: str, timeout: float = 45.0) -> bool:
+        ev = threading.Event()
+        self._confirm = {"event": ev, "answer": None, "question": question}
+        self.speaker.say(question + " Say yes or no.")
+        notify(self.cfg, f"{self.cfg.name} needs a yes/no", question, 15000)
+        ok = ev.wait(timeout)
+        ans = bool(self._confirm.get("answer")) if ok else False
+        self._confirm = None
+        return ans
+
+    def look_at_screen(self, question: str) -> str:
+        if display_off():
+            return "the display is off or blank right now; there is nothing on screen to see"
+        path = RUNTIME_DIR / "frame.png"
+        if self.screen.frame(path) is None:
+            # live feed unavailable (permission refused, helper missing): one-off screenshot
+            try:
+                path = screenshot()
+            except ScreenError as exc:
+                return f"could not capture the screen: {exc}"
+        try:
+            # ffmpeg reports limited-range luma: pure black is 16, not 0.
+            if (mean_brightness(path) or 99.0) < 16.5:
+                return "the display is off or blank right now; there is nothing on screen to see"
+            b64, w, h = as_base64_png(path)
+        finally:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        self._last_shot = (w, h)
+        model = self.cfg.vision_model or self.cfg.model
+        prompt = (f"This is a {w}x{h} screenshot of the user's screen. {question}\n"
+                  "Answer concretely. If asked to find something clickable, give its pixel coordinates as (x, y).")
+        try:
+            desc = ""
+            for chunk in Ollama(self.cfg.ollama, model, self.cfg.keep_alive).chat_stream(
+                    [{"role": "user", "content": prompt}], images_for_last=[b64],
+                    options={"num_predict": 500}):
+                desc += chunk.get("content", "")
+        except LlmError as exc:
+            return f"vision model failed: {exc}"
+        return desc.strip() or "(the vision model returned nothing)"
+
+    def click_at(self, x: float, y: float, button: str, count: int) -> str:
+        if not self.cfg.allow_control:
+            return "mouse control is disabled"
+        w, h = self.devices.screen_size()
+        if not (w and h):
+            w, h = self._last_shot or (1600, 900)
+        if x <= 1.0 and y <= 1.0:
+            px, py = x * w, y * h
+        elif self._last_shot and self._last_shot != (w, h):
+            px, py = x * w / self._last_shot[0], y * h / self._last_shot[1]   # model saw a downscaled image
+        else:
+            px, py = x, y
+        self.guard.check()
+        self.devices.move_px(px, py, duration=0.15)
+        time.sleep(0.1)
+        self.guard.check()
+        self.devices.click(button, count)
+        return f"clicked {button} at ({int(px)}, {int(py)})"
+
+    def _compact_history(self, keep_recent: int = 8, stub_len: int = 200) -> None:
+        """Old tool outputs (file contents, search results) stay in the context
+        long after they matter and crowd out the instructions. Keep the last
+        few messages whole; shrink older tool results to a short stub."""
+        cut = max(0, len(self.history) - keep_recent)
+        for m in self.history[:cut]:
+            if m.get("role") == "tool" and len(m.get("content", "")) > stub_len:
+                m["content"] = m["content"][:stub_len] + " ...(older result trimmed)"
+
+    # ------------------------------------------------------------ memory maintenance
+    _FLUFF = re.compile(r"\b(associates|intends|expressed|previously|seems to|appears to|may |might |possibly|"
+                        r"the conversation|this conversation|asked (the assistant|nova)|wants to know|is interested in learning)\b", re.I)
+
+    def _reflect(self, user_text: str, reply: str, called: Optional[set] = None) -> None:
+        """Background: pull durable facts out of what the user just said."""
+        if len(user_text) < 20 or (called and "remember" in called):
+            return
+        today = dt.datetime.now().strftime("%A %d %B %Y")
+        prompt = (f"Today is {today}.\nUser said: \"{user_text}\"\n\n"
+                  "Extract up to 3 durable facts the user STATED about themselves or their life that would still "
+                  "matter weeks from now: names of people, places, courses, exam or deadline dates, preferences, "
+                  "routines, health, feelings they asked to be remembered. Write absolute dates (convert 'tomorrow' "
+                  "using today's date). Do NOT record requests, reminders, questions, what they are doing today, "
+                  "or anything about this conversation itself (transient things live elsewhere). Third person, one "
+                  "sentence each, one per line. If nothing qualifies, output exactly: NONE")
+        try:
+            out = self.llm.complete(prompt, max_tokens=150)
+        except LlmError:
+            return
+        for line in out.splitlines():
+            s = line.strip(" -*•\t")
+            if not s or s.upper().startswith("NONE") or len(s) < 12 or self._FLUFF.search(s):
+                continue
+            fid, new = self.memory.remember(s, kind="fact", source="reflect")
+            if new:
+                log.info("learned: %s", s)
+
+    def _summarise_current_session(self) -> None:
+        msgs = self.memory.session_messages()
+        if len(msgs) < 2:
+            self.memory.close_session(None)
+            return
+        transcript = "\n".join(f"{m['role']}: {m['content'][:500]}" for m in msgs[-40:])
+        summary = self.llm.complete(
+            "Summarise this conversation in 2-3 sentences, third person, focusing on what the user was doing, "
+            "decided, or felt. Plain text.\n\n" + transcript, max_tokens=160)
+        self.memory.close_session(summary)
+
+    def _catch_up_summaries(self) -> None:
+        for sid in self.memory.unsummarised_sessions():
+            msgs = self.memory.session_messages(sid)
+            transcript = "\n".join(f"{m['role']}: {m['content'][:500]}" for m in msgs[-40:])
+            try:
+                summary = self.llm.complete(
+                    "Summarise this conversation in 2-3 sentences, third person. Plain text.\n\n" + transcript,
+                    max_tokens=160)
+                self.memory.summarise_session(sid, summary)
+            except LlmError:
+                break
+
+    # ------------------------------------------------------------ resource lifecycle
+    def _touch(self) -> None:
+        self.last_activity = time.time()
+
+    def _ensure_loaded(self) -> None:
+        """Bring the GPU models back if they were released for idleness."""
+        if self.speech.loaded:
+            return
+        log.info("waking: reloading speech models")
+        self.state = "waking"
+        t = self.speech.load()
+        threading.Thread(target=self.llm.warm, name="warm-llm", daemon=True).start()
+        self.resting = False
+        self.state = "muted" if self.muted else "listening"
+        log.info("awake again (%s)", t)
+
+    def _idle_loop(self) -> None:
+        while not self._quit.wait(30.0):
+            limit = self.cfg.idle_unload_minutes * 60
+            if limit <= 0 or self.resting or self.speaker.speaking.is_set():
+                continue
+            if time.time() - self.last_activity > limit and self.state in ("listening", "muted"):
+                log.info("idle for %.0f min - releasing GPU models (VAD keeps listening)", limit / 60)
+                self.speech.release(keep_vad=True)
+                self.llm.unload(self.cfg.model)
+                self.screen.stop()
+                self.resting = True
+                notify(self.cfg, f"{self.cfg.name}: resting", "GPU models unloaded; I wake when you speak", 3000)
+
+    # ------------------------------------------------------------ reminders
+    def _reminder_loop(self) -> None:
+        while not self._quit.wait(5.0):
+            for r in self.memory.due_reminders():
+                self.memory.mark_fired(r["id"])
+                text = r["text"]
+                log.info("reminder: %s", text)
+                notify(self.cfg, "Reminder", text, 20000)
+                try:
+                    self._touch(); self._ensure_loaded()
+                    self.speaker.say(f"Reminder: {text}")
+                except Exception as exc:
+                    log.warning("could not speak reminder: %s", exc)
+                self.history.append({"role": "assistant", "content": f"(reminder fired) {text}"})
+
+    # ------------------------------------------------------------ control socket
+    def _socket_loop(self) -> None:
+        try:
+            SOCKET.unlink()
+        except OSError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(SOCKET))
+        os.chmod(SOCKET, 0o600)
+        srv.listen(8)
+        srv.settimeout(1.0)
+        while not self._quit.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
+        srv.close()
+
+    def _serve(self, conn: socket.socket) -> None:
+        with conn:
+            f = conn.makefile("rwb")
+            line = f.readline()
+            if not line:
+                return
+            try:
+                req = json.loads(line)
+                resp = self.handle_command(req)
+            except Exception as exc:
+                resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            f.write((json.dumps(resp) + "\n").encode()); f.flush()
+
+    def handle_command(self, req: dict) -> dict:
+        cmd = req.get("cmd")
+        if cmd == "status":
+            return {"ok": True, **self.status()}
+        if cmd == "mute":
+            self.set_muted(True); return {"ok": True, "muted": True}
+        if cmd == "unmute":
+            self.set_muted(False); return {"ok": True, "muted": False}
+        if cmd == "toggle":
+            self.set_muted(not self.muted); return {"ok": True, "muted": self.muted}
+        if cmd == "stop_speaking":
+            self._interrupt(); return {"ok": True}
+        if cmd == "stop_automation":
+            self.guard.abort.set(); self._interrupt(); return {"ok": True}
+        if cmd == "say":
+            self.speaker.say(str(req.get("text", ""))); return {"ok": True}
+        if cmd in ("ask", "hear"):
+            self.last_tools = []
+            reply = self.on_utterance(str(req.get("text", "")), source="text" if cmd == "ask" else "voice")
+            return {"ok": True, "reply": reply, "tools": list(self.last_tools), "hold": self.hold}
+        if cmd == "mictest":
+            return {"ok": True, **self.mic_test(float(req.get("seconds", 5)))}
+        if cmd == "control":
+            return {"ok": True, "result": self.set_control(bool(req.get("on")))}
+        if cmd == "shortcut":
+            self.macros.load()
+            return {"ok": True, "result": self.run_actions(list(req.get("actions", [])))}
+        if cmd == "flag":
+            return {"ok": True, "result": self.flag_last_turn(str(req.get("text", "")))}
+        if cmd == "remember":
+            fid, new = self.memory.remember(str(req.get("text", "")))
+            return {"ok": True, "id": fid, "new": new}
+        if cmd == "quit":
+            self._quit.set(); return {"ok": True}
+        return {"ok": False, "error": f"unknown command {cmd!r}"}
+
+
+def setup_logging(to_stdout: bool) -> None:
+    ensure_dirs()
+    handlers: List[logging.Handler] = [logging.FileHandler(LOGFILE)]
+    if to_stdout:
+        handlers.append(logging.StreamHandler())
+    logging.basicConfig(level=logging.INFO, handlers=handlers,
+                        format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    for noisy in ("httpx", "httpcore", "faster_whisper", "urllib3"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
