@@ -66,6 +66,37 @@ class ChatGPTError(Exception):
     pass
 
 
+class _Worker:
+    """Playwright's sync API must be used from the thread that created it.
+    All bridge calls are executed on this one thread, in order."""
+
+    def __init__(self) -> None:
+        import queue
+        self._q: "queue.Queue" = queue.Queue()
+        self._t = threading.Thread(target=self._loop, name="chatgpt-bridge", daemon=True)
+        self._t.start()
+
+    def _loop(self) -> None:
+        while True:
+            fn, args, kw, done, box = self._q.get()
+            try:
+                box["result"] = fn(*args, **kw)
+            except BaseException as exc:      # noqa: BLE001 - re-raised on the caller's thread
+                box["error"] = exc
+            done.set()
+
+    def call(self, fn, *args, timeout: Optional[float] = None, **kw):
+        if threading.current_thread() is self._t:
+            return fn(*args, **kw)
+        done = threading.Event(); box: dict = {}
+        self._q.put((fn, args, kw, done, box))
+        if not done.wait(timeout):
+            raise ChatGPTError("the ChatGPT bridge is busy (timed out waiting for it)")
+        if "error" in box:
+            raise box["error"]
+        return box.get("result")
+
+
 class ChatGPT:
     def __init__(self, cdp_url: str = CDP_URL, stable_s: float = 1.5, on_event: Optional[Callable[[str], None]] = None) -> None:
         self.cdp_url = cdp_url
@@ -75,6 +106,32 @@ class ChatGPT:
         self._pw = self._browser = self._page = None
         self._lock = threading.RLock()
         self.seen_ids: set = set()
+        self._w = _Worker()
+
+    # Public entry points run on the bridge thread; the underscored versions do the work.
+    def connect(self) -> None:
+        return self._w.call(self._connect, timeout=120)
+
+    def open_conversation(self, url: str) -> None:
+        return self._w.call(self._open_conversation, url, timeout=120)
+
+    def messages(self) -> List[dict]:
+        return self._w.call(self._messages, timeout=30)
+
+    def generating(self) -> bool:
+        return self._w.call(self._generating, timeout=30)
+
+    def send(self, text: str) -> int:
+        return self._w.call(self._send, text, timeout=180)
+
+    def wait_reply(self, timeout: float = 600.0, on_progress: Optional[Callable[[int], None]] = None) -> Reply:
+        return self._w.call(self._wait_reply, timeout, on_progress, timeout=timeout + 30)
+
+    def ask(self, text: str, timeout: float = 600.0) -> Reply:
+        return self._w.call(self._ask, text, timeout, timeout=timeout + 240)
+
+    def close(self) -> None:
+        return self._w.call(self._close, timeout=30)
 
     # ------------------------------------------------------------ connection
     def _event(self, name: str, detail: str = "") -> None:
@@ -82,7 +139,7 @@ class ChatGPT:
         log.info("chatgpt %s %s", name, detail)
         self.on_event(f"{name} {detail}".strip())
 
-    def connect(self) -> None:
+    def _connect(self) -> None:
         with self._lock:
             if self._page is not None:
                 try:
@@ -114,10 +171,13 @@ class ChatGPT:
 
     @property
     def url(self) -> str:
-        return self._page.url if self._page else ""
+        try:
+            return self._w.call(lambda: self._page.url if self._page else "", timeout=10)
+        except Exception:
+            return ""
 
-    def open_conversation(self, url: str) -> None:
-        self.connect()
+    def _open_conversation(self, url: str) -> None:
+        self._connect()
         if url and url not in self._page.url:
             self._page.goto(url, wait_until="domcontentloaded", timeout=60000)
             time.sleep(1.0)
@@ -133,25 +193,25 @@ class ChatGPT:
                 continue
         return None
 
-    def messages(self) -> List[dict]:
+    def _messages(self) -> List[dict]:
         try:
             return self._page.evaluate(_JS_MESSAGES)
         except Exception as exc:
             raise ChatGPTError(f"cannot read messages: {exc}")
 
-    def generating(self) -> bool:
+    def _generating(self) -> bool:
         return self._first("stop") is not None
 
     def logged_in(self) -> bool:
         return self._first("composer") is not None
 
     # ------------------------------------------------------------ the exchange
-    def send(self, text: str) -> int:
+    def _send(self, text: str) -> int:
         """Type into the composer and submit. Returns the number of user
         messages after sending (used to confirm submission)."""
-        self.connect()
+        self._connect()
         with self._lock:
-            before = self.messages()
+            before = self._messages()
             n_user = sum(1 for m in before if m["role"] == "user")
             self.seen_ids |= {m["id"] for m in before if m["role"] == "assistant" and m["id"]}
             box = self._first("composer")
@@ -170,23 +230,23 @@ class ChatGPT:
                 self._page.keyboard.press("Enter")
             for _ in range(50):
                 time.sleep(0.2)
-                now = sum(1 for m in self.messages() if m["role"] == "user")
+                now = sum(1 for m in self._messages() if m["role"] == "user")
                 if now > n_user:
                     self._event("SENT")
                     return now
             raise ChatGPTError("the message did not appear as sent")
 
-    def wait_reply(self, timeout: float = 600.0, on_progress: Optional[Callable[[int], None]] = None) -> Reply:
+    def _wait_reply(self, timeout: float = 600.0, on_progress: Optional[Callable[[int], None]] = None) -> Reply:
         """Block until a NEW assistant reply is complete; return it whole."""
         t0 = time.time()
         started = None
         last_text, last_change = "", time.time()
         self._event("WAITING")
         while time.time() - t0 < timeout:
-            msgs = self.messages()
+            msgs = self._messages()
             asst = [m for m in msgs if m["role"] == "assistant"]
             new = [m for m in asst if m["id"] and m["id"] not in self.seen_ids] or ([asst[-1]] if asst and not asst[-1]["id"] else [])
-            gen = self.generating()
+            gen = self._generating()
             if new:
                 cur = new[-1]
                 if started is None:
@@ -206,11 +266,11 @@ class ChatGPT:
             time.sleep(0.4)
         raise ChatGPTError("timed out waiting for ChatGPT's reply")
 
-    def ask(self, text: str, timeout: float = 600.0) -> Reply:
-        self.send(text)
-        return self.wait_reply(timeout)
+    def _ask(self, text: str, timeout: float = 600.0) -> Reply:
+        self._send(text)
+        return self._wait_reply(timeout)
 
-    def close(self) -> None:
+    def _close(self) -> None:
         with self._lock:
             try:
                 if self._browser:
