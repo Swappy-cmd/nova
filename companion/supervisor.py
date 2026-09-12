@@ -218,6 +218,27 @@ class Supervisor:
                         break
                     if cmd == "restart":
                         self.stop_worker(); self.launch(worker_root(), "restart requested"); self.wait_healthy()
+                    elif cmd == "estop":
+                        # Emergency stop: kill the worker outright (portal session, partner loop and any
+                        # in-flight action die with it), make sure nothing resumes, then bring Nova back idle.
+                        log.error("EMERGENCY STOP requested")
+                        try:
+                            pj = DATA_DIR / "partner.json"
+                            if pj.exists():
+                                d = json.loads(pj.read_text()); d["status"] = "stopped"; d["pause_reason"] = "emergency stop"
+                                _atomic(pj, d)
+                        except Exception:
+                            pass
+                        if self.proc is not None and self.proc.poll() is None:
+                            self.proc.kill()
+                            try:
+                                self.proc.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                pass
+                        self.proc = None
+                        self._notify("Nova: EMERGENCY STOP - all activity killed; restarting idle")
+                        self._save(estops=self.state.get("estops", 0) + 1)
+                        self.launch(worker_root(), "restart after emergency stop"); self.wait_healthy()
                     elif cmd.startswith("switch "):
                         self.switch(Path(cmd.split(" ", 1)[1]), "requested")
                     elif cmd == "rollback":

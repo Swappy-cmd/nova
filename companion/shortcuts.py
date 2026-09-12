@@ -14,6 +14,7 @@ PREFIX = "companion-"
 DEFAULT: Dict[str, Tuple[str, str, str]] = {
     "mute": ("<Super>m", "toggle", "Companion: mute / unmute microphone"),
     "stop": ("<Super>x", "stop-automation", "Companion: stop talking and stop automation"),
+    "estop": ("<Super>Escape", "estop", "Companion: EMERGENCY STOP (supervisor kills the worker, restarts idle)"),
 }
 
 
