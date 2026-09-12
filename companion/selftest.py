@@ -95,6 +95,10 @@ def _cases() -> List[Case]:
         # --- control (only when enabled) -----------------------------------
         Case("Type hello world.", [{"type_text"}], {"run_command"}, skip_unless="allow_control"),
         Case("Scroll down a bit.", [{"scroll"}], {"run_command"}, skip_unless="allow_control"),
+        # --- partner loop & self-editing (dry-run under self-test) ------------
+        Case("Work with ChatGPT on cleaning up my notes folder.", [{"start_partner_loop"}]),
+        Case("Create a file Documents/companion-notes/todo.md with the line buy milk.", [{"write_file"}], {"run_command"}),
+        Case("Run your own tests.", [{"run_tests"}], {"run_command"}),
         # --- hold mode ("give me a second") ---------------------------------
         Case("Nova, give me a second.", [], set(), r"^on hold$", voice=True),
         Case("What time is it right now?", [], set(), r"^$", voice=True),               # ignored while on hold
@@ -127,8 +131,9 @@ def run(argv: List[str]) -> int:
     only = [a for a in argv if not a.startswith("-")]
     verbose = "-v" in argv
 
-    if RUNTIME_DIR.joinpath("daemon.pid").exists():
-        print("Nova is running. Stop it first:  ai stop"); return 2
+    # Runs beside a live Nova: private runtime dir (own socket), scratch data, no echo-cancel module.
+    runtime = Path(f"/tmp/companion-selftest-{os.getpid()}-run")
+    runtime.mkdir(parents=True, exist_ok=True)
 
     FIXTURES.mkdir(parents=True, exist_ok=True)
     PHYSICS.write_text("# Physics notes\n\n## Chapter 3: Newton's laws\n\nFirst law: a body stays at rest or in "
@@ -146,12 +151,13 @@ def run(argv: List[str]) -> int:
     sink = _pactl("load-module", "module-null-sink", "sink_name=companion_selftest")
     mic = _pactl("load-module", "module-null-sink", "sink_name=companion_selftest_mic")
     env = dict(os.environ, COMPANION_DB=str(scratch), COMPANION_STATE=str(scratch_state), COMPANION_CONFIG=str(scratch_cfg), COMPANION_SHORTCUTS=str(scratch_sc),
+               COMPANION_RUNTIME=str(runtime),
                COMPANION_SINK="companion_selftest",
                COMPANION_MIC="companion_selftest_mic.monitor", COMPANION_SELFTEST="1")
     log = open(LOGFILE, "ab")
     proc = subprocess.Popen([sys.executable, "-m", "companion", "_daemon"], env=env, stdout=log, stderr=log,
                             stdin=subprocess.DEVNULL, start_new_session=True)
-    sock = RUNTIME_DIR / "control.sock"
+    sock = runtime / "control.sock"
     print("starting a private Nova for testing ...", end="", flush=True)
     st = None
     for _ in range(240):
@@ -231,6 +237,8 @@ def _cleanup(proc, sinks, scratch):
             p.unlink()
         except OSError:
             pass
+    import shutil
+    shutil.rmtree(str(scratch).replace(".sqlite3", "-run"), ignore_errors=True)
     try:
         PHYSICS.unlink(); FIXTURES.rmdir()
     except OSError:
