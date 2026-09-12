@@ -224,6 +224,7 @@ class ChatGPT:
             # Idempotent: if this exact text is already the last user message (a previous
             # send whose confirmation timed out), do not send it twice.
             users = [m for m in before if m["role"] == "user"]
+            users_before = users
             if users and _same_text(users[-1]["text"], text):
                 self.seen_ids |= {m["id"] for m in before[:before.index(users[-1])] if m["role"] == "assistant" and m["id"]}
                 self._event("SENT", "(already sent earlier)")
@@ -243,12 +244,16 @@ class ChatGPT:
                 btn.click()
             else:
                 self._page.keyboard.press("Enter")
-            for _ in range(150):                       # up to 30 s: long messages take a moment to appear
+            # The page virtualises long conversations (old messages leave the DOM), so
+            # counting is unreliable: the message is sent when it IS the last user message.
+            for _ in range(150):                       # up to 30 s
                 time.sleep(0.2)
-                now = sum(1 for m in self._messages() if m["role"] == "user")
-                if now > n_user:
+                msgs = self._messages()
+                users = [m for m in msgs if m["role"] == "user"]
+                if users and _same_text(users[-1]["text"], text) and users[-1] is not (users_before[-1] if users_before else None) \
+                        and (not users_before or users[-1]["id"] != users_before[-1]["id"] or not users[-1]["id"]):
                     self._event("SENT")
-                    return now
+                    return len(users)
             raise ChatGPTError("the message did not appear as sent")
 
     def _wait_reply(self, timeout: float = 600.0, on_progress: Optional[Callable[[int], None]] = None) -> Reply:
