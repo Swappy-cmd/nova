@@ -204,7 +204,6 @@ class Daemon:
 
     # ------------------------------------------------------------ lifecycle
     def start(self) -> None:
-        raise SystemExit(3)   # deliberate crash for the rollback test
         os.chdir(Path.home())
         PIDFILE.write_text(str(os.getpid()))
         if not self.llm.alive():
