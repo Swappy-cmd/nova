@@ -692,6 +692,22 @@ class Daemon:
         finally:
             self.speaker.flush()
         reply = " ".join(p.strip() for p in reply_parts if p.strip()).strip()
+        # Stale-answer guard: a reply identical to an earlier one in this session
+        # (after tools ran for a different request) is the model echoing context.
+        earlier = {m["content"].strip() for m in self.history[:-1] if m.get("role") == "assistant" and m.get("content")}
+        if reply and reply in earlier and called and not stop.is_set():
+            log.info("reply repeats an earlier answer verbatim - asking for the current one")
+            msgs.append({"role": "assistant", "content": reply})
+            msgs.append({"role": "user", "content": f"(system: that answered an earlier message. Answer THIS request "
+                                                    f"in one or two sentences, using the tool results above: {user_text})"})
+            fresh = ""
+            for chunk in self.llm.chat_stream(msgs, think=self.cfg.think, stop=stop.is_set):
+                if "content" in chunk:
+                    fresh += chunk["content"]
+            if fresh.strip():
+                reply = fresh.strip()
+                if self._speak_turn:
+                    self.speaker.say(reply)
         if reply:
             self.history.append({"role": "assistant", "content": reply})
             self.memory.log_message("assistant", reply)
