@@ -2,8 +2,9 @@
 # Runs the companion CLI inside its own virtualenv, with the CUDA 12 runtime
 # libraries faster-whisper needs on the library path.
 here="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
-site="$here/.venv/lib/python3.12/site-packages/nvidia"
+venv="$here/.venv"; [ -x "$venv/bin/python" ] || venv="$HOME/AI/companion/.venv"    # worktrees share the dev venv
+site="$venv/lib/python3.12/site-packages/nvidia"
 export LD_LIBRARY_PATH="$site/cublas/lib:$site/cudnn/lib:$site/cuda_nvrtc/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export HF_HOME="${HF_HOME:-$HOME/AI/local-ai/cache/huggingface}"
 export PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}"
-exec "$here/.venv/bin/python" -m companion "$@"
+exec "$venv/bin/python" -m companion "$@"

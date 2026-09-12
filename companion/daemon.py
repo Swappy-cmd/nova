@@ -97,6 +97,9 @@ _INTENT_TOOLS = [
      {"set_style", "reset_style"}),
     (re.compile(r"\b(normal|default|usual) (tone|self|personality|style)\b|\breset your (tone|style|personality)\b", re.I),
      {"reset_style"}),
+    (re.compile(r"\b(work|collaborate) with (chat ?gpt|gpt)\b|\bask (chat ?gpt|gpt) to help\b|\bpartner loop\b", re.I),
+     {"start_partner_loop", "stop_partner_loop", "resume_partner_loop", "partner_status"}),
+    (re.compile(r"\bask (chat ?gpt|gpt)\b", re.I), {"ask_chatgpt", "start_partner_loop"}),
     (re.compile(r"\b(switch|change|use|swap) (to )?(a |the )?(smarter|bigger|faster|smaller|better|different|other|\d+b) (model|brain|ai)\b|"
                 r"\b(switch|change|swap) (your )?model\b|\bwhich models? (do you have|are installed|can you use)\b", re.I),
      {"set_model", "list_models"}),
@@ -227,9 +230,14 @@ class Daemon:
             t.start()
             self._threads.append(t)
         log.info("ready in %.1fs (%s)", time.time() - self.started, timings)
+        ver = os.environ.get("NOVA_VERSION", "")
         if self.cfg.greet and not self.muted:
             n = len(self.memory.pending_reminders())
-            self.speaker.say(f"{self.cfg.name} here." + (f" You have {n} reminder{'s' if n != 1 else ''} pending." if n else ""))
+            self.speaker.say(f"{self.cfg.name} here." + (f" Version {ver}." if ver and ver != "main" else "") +
+                             (f" You have {n} reminder{'s' if n != 1 else ''} pending." if n else ""))
+        if self.partner.state.get("status") == "running":      # interrupted by a crash/restart: carry on
+            log.info("partner loop was running before restart - resuming")
+            self.partner.resume()
         notify(self.cfg, f"{self.cfg.name} is listening" if not self.muted else f"{self.cfg.name} is muted",
                "say something, or press the mute hotkey")
 
@@ -285,7 +293,7 @@ class Daemon:
             notify(self.cfg, f"{self.cfg.name}: paused", "you're using the computer - I'll wait", 2000)
 
     def status(self) -> dict:
-        return {"version": __version__, "state": self.state, "muted": self.muted, "resting": self.resting, "hold": self.hold,
+        return {"version": __version__, "nova_version": os.environ.get("NOVA_VERSION", "dev"), "state": self.state, "muted": self.muted, "resting": self.resting, "hold": self.hold,
                 "idle_s": int(time.time() - self.last_activity),
                 "speaking": self.speaker.speaking.is_set(), "model": self.cfg.model,
                 "voice": self.cfg.voice, "listen_mode": self.cfg.listen_mode,
