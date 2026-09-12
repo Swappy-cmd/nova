@@ -11,3 +11,4 @@ jeepney
 httpx
 nvidia-cublas-cu12
 nvidia-cudnn-cu12
+playwright

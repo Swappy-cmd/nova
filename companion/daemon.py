@@ -38,6 +38,7 @@ from .screen import LiveScreen, ScreenError, as_base64_png, display_off, mean_br
 from .speaker import Speaker
 from .state import State
 from .macros import Macros
+from .partner import Partner
 from .speech import Speech, pcm16_to_float
 from .videos import Jobs as VideoJobs
 
@@ -181,7 +182,10 @@ class Daemon:
         self.videos = VideoJobs(self._announce)
         self.cstate = State()          # current-state.md (what Ab is working on)
         self.macros = Macros()         # voice shortcuts, run without the model
+        self.partner = Partner(self)   # ChatGPT partner loop
+        self.last_confirm = ""         # "yes" | "no" | "timeout" - set by confirm()
         self.history: List[dict] = []
+        self._speak_turn = True
         self.last_tools: List[dict] = []
         self.last_turn: Dict[str, Any] = {}
         self.last_exchange = 0.0
@@ -534,7 +538,8 @@ class Daemon:
                 f"{dt.datetime.fromtimestamp(r['due']):%a %H:%M} {r['text']}" for r in pending))
         return "\n\n".join(lines)
 
-    def _turn(self, user_text: str) -> str:
+    def _turn(self, user_text: str, reflect: bool = True, speak: bool = True) -> str:
+        self._speak_turn = speak
         self.guard.abort.clear()
         self._gen_stop = threading.Event()
         stop = self._gen_stop
@@ -561,7 +566,7 @@ class Daemon:
                             log.info("phase: speaking")
                         content += chunk["content"]
                         self.state = "speaking"
-                        self.speaker.feed(chunk["content"])
+                        (self.speaker.feed(chunk["content"]) if self._speak_turn else None)
                     if "tool_calls" in chunk:
                         pending_calls += chunk["tool_calls"]
                     if "done" in chunk:
@@ -618,7 +623,7 @@ class Daemon:
                     content = ""
                     for chunk in self.llm.chat_stream(msgs, tools=toolset, think=self.cfg.think, stop=stop.is_set):
                         if "content" in chunk:
-                            content += chunk["content"]; self.speaker.feed(chunk["content"])
+                            content += chunk["content"]; (self.speaker.feed(chunk["content"]) if self._speak_turn else None)
                         if "tool_calls" in chunk:
                             for call in chunk["tool_calls"]:
                                 fn = call.get("function", {})
@@ -652,7 +657,7 @@ class Daemon:
                 if not nudged_calls:
                     # prose again; keep it (so the user hears it) and insist once more
                     if content:
-                        reply_parts.append(content); self.speaker.feed(content)
+                        reply_parts.append(content); (self.speaker.feed(content) if self._speak_turn else None)
                     continue
                 msgs.append({"role": "assistant", "content": content, "tool_calls": nudged_calls})
                 for call in nudged_calls:
@@ -666,7 +671,7 @@ class Daemon:
                 content = ""
                 for chunk in self.llm.chat_stream(msgs, tools=toolset, think=self.cfg.think, stop=stop.is_set):
                     if "content" in chunk:
-                        content += chunk["content"]; self.speaker.feed(chunk["content"])
+                        content += chunk["content"]; (self.speaker.feed(chunk["content"]) if self._speak_turn else None)
                     if "tool_calls" in chunk:
                         for call in chunk["tool_calls"]:
                             fn = call.get("function", {})
@@ -696,7 +701,8 @@ class Daemon:
         self.last_turn = {"text": user_text, "tools": [t["name"] for t in self.last_tools], "reply": reply,
                           "when": dt.datetime.now().strftime("%Y-%m-%d %H:%M")}
         self.state = "muted" if self.muted else "listening"
-        threading.Thread(target=self._reflect, args=(user_text, reply, set(called)), daemon=True).start()
+        if reflect:
+            threading.Thread(target=self._reflect, args=(user_text, reply, set(called)), daemon=True).start()
         return reply
 
     def mic_test(self, seconds: float = 5.0) -> dict:
@@ -729,6 +735,22 @@ class Daemon:
                     "logprob": round(lp, 2), "seconds": seconds}
         finally:
             self.muted = was_muted
+
+    def partner_act(self, chatgpt_text: str):
+        """Carry out what ChatGPT said, with Nova's own model and tools, and
+        produce the report to send back. -> (report, tools_used, needs_user)"""
+        self.last_confirm = ""
+        framing = ("[PARTNER LOOP] ChatGPT, my reasoning partner, sent this instruction for the current goal. "
+                   "Carry it out now using your tools (file tools, run_tests, run_command, open_app, screen, "
+                   "web). Do not just restate it. Then write a concise, factual REPORT for ChatGPT: what you did, "
+                   "exact results/outputs (trimmed), errors, and anything you could not do and why. No questions "
+                   "to ChatGPT beyond what it needs.\n\nChatGPT said:\n" + chatgpt_text)
+        with self._turn_lock:
+            self.last_tools = []
+            report = self._turn(framing, reflect=False, speak=False) or "(no report produced)"
+            used = [t["name"] for t in self.last_tools]
+        needs_user = self.last_confirm == "timeout"
+        return report, used, needs_user
 
     def set_control(self, on: bool) -> str:
         """Keyboard/mouse control on or off, live."""
@@ -827,6 +849,7 @@ class Daemon:
         notify(self.cfg, f"{self.cfg.name} needs a yes/no", question, 15000)
         ok = ev.wait(timeout)
         ans = bool(self._confirm.get("answer")) if ok else False
+        self.last_confirm = ("yes" if ans else "no") if ok else "timeout"
         self._confirm = None
         return ans
 
@@ -1041,6 +1064,22 @@ class Daemon:
             return {"ok": True, "reply": reply, "tools": list(self.last_tools), "hold": self.hold}
         if cmd == "mictest":
             return {"ok": True, **self.mic_test(float(req.get("seconds", 5)))}
+        if cmd == "partner":
+            sub = req.get("sub")
+            if sub == "start":
+                return {"ok": True, "result": self.partner.start(str(req.get("goal", "")), str(req.get("url", "")), int(req.get("max_turns", 30)))}
+            if sub == "stop":
+                return {"ok": True, "result": self.partner.stop()}
+            if sub == "resume":
+                return {"ok": True, "result": self.partner.resume()}
+            if sub == "status":
+                return {"ok": True, **self.partner.status()}
+            if sub == "ask":
+                try:
+                    r = self.partner.gpt.ask(str(req.get("text", "")), timeout=float(req.get("timeout", 600)))
+                    return {"ok": True, "reply": r.text, "id": r.id}
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc)}
         if cmd == "control":
             return {"ok": True, "result": self.set_control(bool(req.get("on")))}
         if cmd == "shortcut":
