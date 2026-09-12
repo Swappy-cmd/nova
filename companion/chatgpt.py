@@ -66,6 +66,14 @@ class ChatGPTError(Exception):
     pass
 
 
+def _same_text(a: str, b: str) -> bool:
+    """The page re-flows whitespace and drops code-fence markers; compare loosely."""
+    import re
+    na = re.sub(r"[^a-z0-9]+", "", a.lower())[:400]
+    nb = re.sub(r"[^a-z0-9]+", "", b.lower())[:400]
+    return bool(na) and na == nb
+
+
 class _Worker:
     """Playwright's sync API must be used from the thread that created it.
     All bridge calls are executed on this one thread, in order."""
@@ -213,6 +221,13 @@ class ChatGPT:
         with self._lock:
             before = self._messages()
             n_user = sum(1 for m in before if m["role"] == "user")
+            # Idempotent: if this exact text is already the last user message (a previous
+            # send whose confirmation timed out), do not send it twice.
+            users = [m for m in before if m["role"] == "user"]
+            if users and _same_text(users[-1]["text"], text):
+                self.seen_ids |= {m["id"] for m in before[:before.index(users[-1])] if m["role"] == "assistant" and m["id"]}
+                self._event("SENT", "(already sent earlier)")
+                return n_user
             self.seen_ids |= {m["id"] for m in before if m["role"] == "assistant" and m["id"]}
             box = self._first("composer")
             if box is None:
@@ -228,7 +243,7 @@ class ChatGPT:
                 btn.click()
             else:
                 self._page.keyboard.press("Enter")
-            for _ in range(50):
+            for _ in range(150):                       # up to 30 s: long messages take a moment to appear
                 time.sleep(0.2)
                 now = sum(1 for m in self._messages() if m["role"] == "user")
                 if now > n_user:
