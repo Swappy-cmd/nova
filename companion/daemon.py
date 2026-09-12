@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -89,6 +90,9 @@ _INTENT_TOOLS = [
     (re.compile(r"\b(i(?:'m| am) (now )?(working on|doing|starting|focus(ing|ed) on|stuck on|waiting (for|on)|done with|finished with)|"
                 r"i (just )?(started|finished|completed|submitted|gave up on)|note where (i|we) left off|(add|put) (this|that|it) to my (tasks|priorities|list))\b", re.I),
      {"update_state"}),
+    (re.compile(r"\S+\.(md|txt|py|json|csv|pdf|toml|yaml|yml|sh|html)\b", re.I),
+     {"read_file", "read_aloud", "find_files", "write_file", "replace_in_file", "make_study_video", "list_files"}),
+    (re.compile(r"\bclipboard\b", re.I), {"read_clipboard"}),
     # A file referred to by description must be located with a file tool, not asked about.
     (re.compile(r"\b(my|the|that|this) (\w+ ){0,2}(notes?|file|report|document|essay|assignment|pdf|sheet|slides?|readme)\b", re.I),
      {"find_files", "read_file", "read_aloud", "list_files", "make_study_video"}),
@@ -223,6 +227,13 @@ class Daemon:
         threading.Thread(target=self.llm.warm, name="warm-llm", daemon=True).start()
         self._catch_up_summaries()
         set_mic_mute(self.muted)
+        self._inhibit = None
+        if self.cfg.keep_awake and shutil.which("gnome-session-inhibit"):
+            # Held for as long as this process lives: no screen blank, no idle suspend.
+            self._inhibit = subprocess.Popen(["gnome-session-inhibit", "--inhibit", "idle:suspend", "--inhibit-only",
+                                              "--app-id", "nova", "--reason", "Nova is listening"],
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            log.info("keeping the session awake (gnome-session-inhibit pid %d)", self._inhibit.pid)
         self.state = "muted" if self.muted else "listening"
         for target, name in ((self._listen_loop, "listener"), (self._reminder_loop, "reminders"),
                              (self._socket_loop, "control"), (self._idle_loop, "idle")):
@@ -269,6 +280,8 @@ class Daemon:
             pass
         self.aec.unload()
         self.screen.stop()
+        if getattr(self, "_inhibit", None):
+            self._inhibit.terminate()
         set_mic_mute(False)
         self.devices.close()
         for p in (SOCKET, PIDFILE):

@@ -54,6 +54,7 @@ class Config:
     max_history_turns: int = 30        # turns kept in the live context
     memory_top_k: int = 8
     screen_feed_idle_s: float = 600.0  # close the live screen feed (and GNOME's sharing indicator) after this idle time
+    keep_awake: bool = True            # while Nova runs, stop GNOME blanking/locking the screen and suspending on idle
     notify: bool = True
     greet: bool = True                 # say a short line when started (proves audio works)
     allow_shell: bool = True           # run_command tool

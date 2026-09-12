@@ -37,7 +37,7 @@ class EchoCancel:
 
     def load(self, source_master: Optional[str] = None, noise_suppression: bool = True,
              auto_gain: bool = True) -> bool:
-        if not shutil.which("pactl"):
+        if not shutil.which("pactl") or os.environ.get("COMPANION_SELFTEST"):
             return False
         existing = _pactl("list", "short", "modules").stdout
         for line in existing.splitlines():
