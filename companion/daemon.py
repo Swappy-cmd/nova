@@ -40,6 +40,7 @@ from .speaker import Speaker
 from .state import State
 from .macros import Macros
 from .partner import Partner
+from .router import NONE, SEVERAL, Router, build_snapshot
 from .speech import Speech, pcm16_to_float
 from .videos import Jobs as VideoJobs
 
@@ -96,6 +97,8 @@ _INTENT_TOOLS = [
     # A file referred to by description must be located with a file tool, not asked about.
     (re.compile(r"\b(my|the|that|this) (\w+ ){0,2}(notes?|file|report|document|essay|assignment|pdf|sheet|slides?|readme)\b", re.I),
      {"find_files", "read_file", "read_aloud", "list_files", "make_study_video"}),
+    (re.compile(r"\bwhen i say\b|\bmake (a|me a) (voice )?shortcut\b", re.I), {"add_shortcut"}),
+    (re.compile(r"^\W*run\b(?!.*\btests?\b)|\brun (the|a|this|that) command\b|\bexecute\b|\bin (the|my) terminal\b", re.I), {"run_command"}),
     (re.compile(r"\b(talk|speak|sound|be|act|answer|reply) (more|less|like|as|in a|a bit|with)\b|\bcall me\b|\bchange your (tone|voice style|personality|attitude)\b|"
                 r"\b(shorter|longer) (answers|replies)\b|\bfrom now on\b", re.I),
      {"set_style", "reset_style"}),
@@ -181,7 +184,11 @@ class Daemon:
         self.screen = LiveScreen(idle_s=self.cfg.screen_feed_idle_s, log=log)
         self.devices = Devices(self.activity, desktop=self.screen)
         self.aec = EchoCancel()
-        self.llm = Ollama(self.cfg.ollama, self.cfg.model, self.cfg.keep_alive)
+        self.llm = Ollama(self.cfg.ollama, self.cfg.model, self.cfg.keep_alive)          # reasoning / conversation
+        self.router = Router(self.cfg.ollama, self.cfg.router_model, self.cfg.router_keep_alive,
+                             self.cfg.router_num_gpu, self.cfg.router_min_confidence,
+                             self.cfg.router_num_ctx)                                    # tool choice only
+        self.active_files: List[str] = []   # recent file paths from tool calls, for the router snapshot
         self.memory = Memory(DB, self.cfg.ollama, self.cfg.embed_model)
         self.speech = Speech(self.cfg.whisper_model, self.cfg.language, self.cfg.voice, self.cfg.vad_threshold)
         self.speaker = Speaker(self.speech.tts, lambda: self.cfg.voice, lambda: self.cfg.speed,
@@ -192,6 +199,7 @@ class Daemon:
         self.partner = Partner(self)   # ChatGPT partner loop
         self.last_confirm = ""         # "yes" | "no" | "timeout" - set by confirm()
         self.last_inference_model = "" # model name reported by Ollama for the most recent chat request
+        self.last_route = None         # the router's Decision for the most recent turn
         self.history: List[dict] = []
         self._speak_turn = True
         self.last_tools: List[dict] = []
@@ -276,6 +284,7 @@ class Daemon:
         self.speech.release()
         self.llm.unload()
         try:
+            self.router.unload()
             self.llm.unload(self.cfg.embed_model)
         except Exception:
             pass
@@ -310,7 +319,7 @@ class Daemon:
         return {"version": __version__, "nova_version": os.environ.get("NOVA_VERSION", "dev"), "state": self.state, "muted": self.muted, "resting": self.resting, "hold": self.hold,
                 "idle_s": int(time.time() - self.last_activity),
                 "speaking": self.speaker.speaking.is_set(), "model": self.llm.model,
-                "model_used": self.last_inference_model,
+                "model_used": self.last_inference_model, "router_model": self.router.model,
                 "voice": self.cfg.voice, "listen_mode": self.cfg.listen_mode,
                 "echo_cancel": self.aec.active, "control": self.cfg.allow_control,
                 "uptime_s": int(time.time() - self.started), "history_turns": len(self.history) // 2,
@@ -502,6 +511,42 @@ class Daemon:
             log.info("%s: %s", "typed" if source == "text" else "heard", text) if source == "text" else None
             return self._turn(text)
 
+    def _route_tools(self, user_text: str) -> List[dict]:
+        """Ask the small router which tool this request needs and hand the
+        reasoning model only that schema (or none). Any doubt -> full toolset,
+        which is exactly the pre-router behaviour."""
+        full = tools.offered(self.cfg)
+        self.last_route = None
+        if not self.cfg.router_enabled or not full:
+            return full
+        names = [t["function"]["name"] for t in full]
+        descs = {t["function"]["name"]: t["function"]["description"] for t in full}
+        goal = (self.cstate.sections.get("Working on") or [""])[0] if self.cstate.sections else ""
+        snap = build_snapshot(goal, self.active_files, names, self._confirm is not None)
+        d = self.router.route(snap, user_text, descs, same_as_reasoning=(self.router.model == self.llm.model))
+        self.last_route = d
+        if not d.ok or d.error:
+            return full
+        if d.tool == SEVERAL:
+            return full
+        # Nova supplements the router: tools the deterministic intent layer already
+        # knows this request needs are always offered, so a single-tool pick cannot
+        # strip a chained request ("find X, read it, remind me") of its other steps.
+        wanted = set() if d.tool == NONE else {d.tool}
+        wanted |= _missing_tools(user_text, set()) & set(names)
+        if not wanted:
+            return []
+        return [t for t in full if t["function"]["name"] in wanted]
+
+    def _note_active_file(self, args: dict) -> None:
+        for k in ("path", "notes", "target"):
+            v = args.get(k)
+            if isinstance(v, str) and ("/" in v or "." in v) and len(v) < 200:
+                if v in self.active_files:
+                    self.active_files.remove(v)
+                self.active_files.insert(0, v)
+                del self.active_files[8:]
+
     def _system_prompt(self, user_text: str) -> str:
         now = dt.datetime.now()
         facts = self.memory.recall(user_text, k=self.cfg.memory_top_k)
@@ -574,7 +619,7 @@ class Daemon:
         self.history = self.history[-2 * self.cfg.max_history_turns:]
         self._compact_history()
         msgs = [{"role": "system", "content": self._system_prompt(user_text)}] + self.history
-        toolset = tools.offered(self.cfg)
+        toolset = self._route_tools(user_text)
         reply_parts: List[str] = []
         called: set = set()
         executed: List[tuple] = []
@@ -609,6 +654,7 @@ class Daemon:
                     name, args = fn.get("name", ""), fn.get("arguments", {})
                     called.add(name)
                     self.last_tools.append({"name": name, "args": args})
+                    self._note_active_file(args if isinstance(args, dict) else {})
                     log.info("tool %s(%s)", name, json.dumps(args)[:200])
                     self.state = f"tool:{name}"
                     # Small models loop on input tools ("ai settings", "i settings", ...).
@@ -631,6 +677,7 @@ class Daemon:
                     self.history.append(tool_msg)
             # Deterministic fallback first: a request that names a file, and no
             # file tool was called -> run find_files ourselves, hand over the result.
+            toolset = tools.offered(self.cfg)      # safety nets always get the full toolset
             missing = _missing_tools(user_text, called) if not stop.is_set() else set()
             if "find_files" in missing and not ({"find_files", "read_file", "read_aloud", "list_files"} & called):
                 key = guess_file_keyword(user_text)
@@ -1129,7 +1176,10 @@ class Daemon:
             self.last_tools = []
             reply = self.on_utterance(str(req.get("text", "")), source="text" if cmd == "ask" else "voice")
             return {"ok": True, "reply": reply, "tools": list(self.last_tools), "hold": self.hold,
-                    "model": self.llm.model, "model_used": self.last_inference_model}
+                    "model": self.llm.model, "model_used": self.last_inference_model,
+                    "router": ({"tool": self.last_route.tool, "confidence": self.last_route.confidence,
+                                "model": self.last_route.model, "error": self.last_route.error}
+                               if getattr(self, "last_route", None) else None)}
         if cmd == "mictest":
             return {"ok": True, **self.mic_test(float(req.get("seconds", 5)))}
         if cmd == "partner":
