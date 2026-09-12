@@ -320,6 +320,23 @@ def cmd_chat(args):
         print("\nbye (Nova still running)"); return 0
 
 
+def cmd_estop(args):
+    """Emergency stop: graceful request to the worker (1 s), then the supervisor kills it regardless."""
+    import threading
+    from .supervisor import supervisor_pid, send_command
+    t = threading.Thread(target=lambda: _send({"cmd": "stop_automation"}, 1), daemon=True); t.start(); t.join(1.2)
+    if supervisor_pid():
+        send_command("estop"); print("emergency stop sent to the supervisor (worker killed, restarting idle)")
+    else:
+        pid = _running_pid()
+        if pid:
+            os.kill(pid, 9); print("worker killed (no supervisor running)")
+        else:
+            print("nothing running")
+    subprocess.Popen(["notify-send", "-a", "Nova", "-u", "critical", "EMERGENCY STOP"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return 0
+
+
 def cmd_mic(args):
     """ai mic            list microphones
        ai mic 2          use microphone 2 (also sets the system default)
@@ -597,6 +614,7 @@ def cmd_settings(args):
             ("Close screen feed after idle", f"{cfg.screen_feed_idle_s / 60:g} min"),
             ("Ollama keep-alive", cfg.keep_alive),
             ("Desktop notifications", "on" if cfg.notify else "off"),
+            ("Keep screen awake while running", "on" if cfg.keep_awake else "off"),
             ("OTHER", None),
             ("Save these as my default", ""),
             ("Reset to my saved default", ""),
@@ -734,6 +752,9 @@ def cmd_settings(args):
         elif label.startswith("Ollama keep-alive"):
             v = _pick("How long Ollama keeps the model loaded between replies", [("5m", "5 min"), ("30m", "30 min (default)"), ("2h", "2 hours"), ("-1", "forever while Nova runs")], cfg.keep_alive)
             if v: cfg.keep_alive = v; changed = True
+        elif label.startswith("Keep screen awake"):
+            v = _pick("Keep the session awake while Nova runs", [(True, "on - no screen blank / idle suspend while Nova is up"), (False, "off - normal GNOME idle behaviour")], cfg.keep_awake)
+            if v is not None: cfg.keep_awake = v; changed = True
         elif label.startswith("Desktop notifications"):
             v = _pick("Notifications", [(True, "on"), (False, "off")], cfg.notify)
             if v is not None: cfg.notify = v; changed = True
@@ -811,7 +832,7 @@ COMMANDS = {
     "stop-automation": _simple("stop_automation"),
     "remember": cmd_remember, "recall": cmd_recall, "facts": cmd_facts, "forget": cmd_forget,
     "reminders": cmd_reminders, "remind": cmd_remind, "hotkeys": cmd_hotkeys, "config": cmd_config,
-    "state": cmd_state, "flag": _simple("flag"), "chat": cmd_chat, "mic": cmd_mic, "settings": cmd_settings,
+    "state": cmd_state, "flag": _simple("flag"), "estop": cmd_estop, "chat": cmd_chat, "mic": cmd_mic, "settings": cmd_settings,
     "model": cmd_model, "shortcut": cmd_shortcut, "shortcuts": cmd_shortcut, "partner": cmd_partner, "update": cmd_update, "_supervisor": lambda a: __import__("companion.supervisor", fromlist=["main"]).main(),
     "test": lambda args: __import__("companion.selftest", fromlist=["run"]).run(args),
 }
