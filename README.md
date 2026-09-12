@@ -78,6 +78,14 @@ morning report for why; turn it on with `ai config allow_control true`.
 the command back and hearing you say "yes"; destructive commands are refused
 outright (`sudo`, `rm -rf /`, disk tools, `curl | sh`, shutdown).
 
+## Working with ChatGPT, versions, supervisor
+
+See `~/AI/COMMANDS.txt` (sections "WORKING WITH CHATGPT" and "NOVA VERSIONS"). In short: `ai partner browser` once, then
+`ai partner start "goal"`; ChatGPT advises, Nova's own tools act, the same confirmation gates apply; `ai partner stop`
+or Super+X stops the loop at the next checkpoint, **Super+Escape / `ai estop`** kills everything at once via the
+supervisor. New versions: `ai update begin` → edit `~/AI/companion-next` → `ai update apply` (tests gate it, live
+handover with health check, `ai update rollback` to go back).
+
 ## Settings
 
 `ai config` shows everything; `ai config key value` changes one (restart to
