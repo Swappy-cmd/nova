@@ -1054,7 +1054,7 @@ class Daemon:
         desc = ""
         for chunk in Ollama(self.cfg.ollama, model, self.cfg.keep_alive).chat_stream(
                 [{"role": "user", "content": prompt}], images_for_last=[b64],
-                options={"num_predict": num_predict, "temperature": 0}, format_json=json_out):
+                options={"num_predict": num_predict, "temperature": 0, "num_ctx": 8192}, format_json=json_out):
             desc += chunk.get("content", "")
         return desc.strip()
 
