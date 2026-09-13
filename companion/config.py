@@ -71,6 +71,7 @@ class Config:
     greet: bool = True                 # say a short line when started (proves audio works)
     allow_shell: bool = True           # run_command tool
     allow_control: bool = True         # keyboard/mouse tools
+    verify_pointer: bool = True        # after moving to a described target, look again and correct once
     web_search: bool = True
 
     @classmethod

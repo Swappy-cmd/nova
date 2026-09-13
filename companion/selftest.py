@@ -95,6 +95,9 @@ def _cases() -> List[Case]:
         # --- control (only when enabled) -----------------------------------
         Case("Type hello world.", [{"type_text"}], {"run_command"}, skip_unless="allow_control"),
         Case("Scroll down a bit.", [{"scroll"}], {"run_command"}, skip_unless="allow_control"),
+        Case("Hover over the avatar at the top right.", [{"move_mouse"}], {"click_at", "run_command"}, skip_unless="allow_control"),
+        Case("Click the blue Post button.", [{"click_at"}], {"run_command"}, skip_unless="allow_control"),
+        Case("Scroll down the LinkedIn feed.", [{"scroll"}], {"run_command"}, skip_unless="allow_control"),
         # --- partner loop & self-editing (dry-run under self-test) ------------
         Case("Work with ChatGPT on cleaning up my notes folder.", [{"start_partner_loop"}]),
         Case("Create a file Documents/companion-notes/todo.md with the line buy milk.", [{"write_file", "save_note"}], {"run_command"}),

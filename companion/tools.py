@@ -26,6 +26,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 
+from .control import ControlError
+
 log = logging.getLogger("companion.tools")
 
 TOOLS: List[dict] = []
@@ -190,40 +192,42 @@ def _clipboard(ctx):
 
 # ---------------------------------------------------------------- screen
 @tool("look_at_screen", "Take a screenshot and answer a question about what is on screen (read messages, "
-      "check a page, find a button). Returns a description; coordinates are in the screenshot's pixel space.",
-      {"question": {"type": "string", "description": "what to look for or describe"}}, ["question"])
+      "check a page, see whether the last action worked). Returns a description; any (x, y) it mentions are "
+      "screen pixels you can pass to click_at / move_mouse. To click or hover on something, you do not need this "
+      "first - give click_at / move_mouse a `target` instead.",
+      {"question": {"type": "string"}}, ["question"])
 def _look(ctx, question: str):
     return ctx.look_at_screen(question)
 
 
-@tool("click_at", "Move the mouse to a point and click. x, y in pixels of the last look_at_screen "
-      "image (or fractions 0..1 of the screen).",
-      {"x": {"type": "number"}, "y": {"type": "number"},
+_TARGET = {"type": "string", "description": "What to aim at, in words, as a person would say it: 'the Me avatar "
+           "at the top right', 'the blue Post button', 'the search box'. Preferred over x, y."}
+
+
+@tool("click_at", "Click something on screen. Give `target` (a description) and Nova finds it, glides the pointer "
+      "there, checks it landed, then clicks. x, y (screen pixels from look_at_screen, or fractions 0..1) only if "
+      "you already have exact numbers. Never invent coordinates.",
+      {"target": _TARGET, "x": {"type": "number"}, "y": {"type": "number"},
        "button": {"type": "string", "enum": ["left", "right", "middle"]},
-       "double": {"type": "boolean"}}, ["x", "y"], needs="allow_control")
-def _click(ctx, x: float, y: float, button: str = "left", double: bool = False):
+       "double": {"type": "boolean"}}, [], needs="allow_control")
+def _click(ctx, target: str = "", x: float = None, y: float = None, button: str = "left", double: bool = False):
     if SELFTEST:
-        return f"(self-test) would click {button} at ({x}, {y})"
-    return ctx.click_at(float(x), float(y), button, 2 if double else 1)
+        return f"(self-test) would click {button} on {target or (x, y)}"
+    return ctx.click_at(x, y, button, 2 if double else 1, target or "")
 
 
-@tool("move_mouse", "Move the mouse pointer without clicking. x, y in pixels of the last look_at_screen image "
-      "(or fractions 0..1). Optional dx, dy for a relative nudge instead.",
-      {"x": {"type": "number"}, "y": {"type": "number"}, "dx": {"type": "number"}, "dy": {"type": "number"}},
+@tool("move_mouse", "Move the pointer without clicking - to hover over something (a menu, an avatar, a tooltip). "
+      "Give `target` (a description) and Nova finds it, glides there and checks it landed. Or x, y (screen "
+      "pixels / fractions 0..1), or dx, dy for a small relative nudge.",
+      {"target": _TARGET, "x": {"type": "number"}, "y": {"type": "number"}, "dx": {"type": "number"}, "dy": {"type": "number"}},
       [], needs="allow_control")
-def _move(ctx, x: float = None, y: float = None, dx: float = None, dy: float = None):
+def _move(ctx, target: str = "", x: float = None, y: float = None, dx: float = None, dy: float = None):
     if SELFTEST:
-        return f"(self-test) would move mouse to ({x}, {y}) / by ({dx}, {dy})"
-    ctx.guard.check()
-    if dx is not None or dy is not None:
+        return f"(self-test) would move mouse to {target or (x, y)} / by ({dx}, {dy})"
+    if not target and (dx is not None or dy is not None):
+        ctx.guard.check()
         ctx.devices.move_by(int(dx or 0), int(dy or 0)); return f"moved by ({dx or 0}, {dy or 0})"
-    if x is None or y is None:
-        return "give x and y, or dx and dy"
-    w, h = ctx.devices.screen_size()
-    if x <= 1.0 and y <= 1.0 and w:
-        x, y = x * w, y * h
-    ctx.devices.move_px(float(x), float(y), duration=0.2)
-    return f"pointer at ({int(x)}, {int(y)})"
+    return ctx.point_at(x, y, target or "")
 
 
 @tool("type_text", "Type text with the keyboard into the focused window.",
@@ -246,14 +250,14 @@ def _press(ctx, keys: str):
     return f"pressed {keys}"
 
 
-@tool("scroll", "Scroll the mouse wheel. Positive = down, negative = up (units of wheel clicks).",
-      {"amount": {"type": "integer"}}, ["amount"], needs="allow_control")
-def _scroll(ctx, amount: int):
+@tool("scroll", "Scroll the mouse wheel. amount: positive = down, negative = up, in wheel clicks (3 = a little, "
+      "10 = a screenful). Scrolling happens under the pointer: give `target` (e.g. 'the LinkedIn feed', 'the chat "
+      "list on the left') to scroll a particular area; without it the current pointer position is used.",
+      {"amount": {"type": "integer"}, "target": _TARGET}, ["amount"], needs="allow_control")
+def _scroll(ctx, amount: int, target: str = ""):
     if SELFTEST:
-        return f"(self-test) would scroll {amount}"
-    ctx.guard.check()
-    ctx.devices.scroll(int(amount))
-    return f"scrolled {amount}"
+        return f"(self-test) would scroll {amount}" + (f" over {target}" if target else "")
+    return ctx.scroll_at(int(amount), target or "")
 
 
 # ---------------------------------------------------------------- apps
@@ -735,6 +739,12 @@ def call(ctx, name: str, args: Any) -> str:
         return str(fn(ctx, **(args or {})))
     except TypeError as exc:
         return f"bad arguments for {name}: {exc}"
+    except ControlError as exc:
+        # "stop" from the user ends the whole turn; anything else ("could not see X")
+        # goes back to the model so it can say so or try differently
+        if getattr(getattr(ctx, "guard", None), "abort", None) is not None and ctx.guard.abort.is_set():
+            raise
+        return f"{name}: {exc}"
     except Exception as exc:
         log.exception("tool %s failed", name)
         return f"{name} failed: {type(exc).__name__}: {exc}"
