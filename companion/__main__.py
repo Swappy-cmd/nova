@@ -483,6 +483,32 @@ def cmd_discord(args):
     return 0
 
 
+def cmd_camera(args):
+    """ai camera list | add NAME URL | remove NAME | test NAME [question]"""
+    cfg = Config.load()
+    sub = args[0] if args else "list"
+    cams = dict(cfg.cameras or {})
+    if sub == "add" and len(args) >= 3:
+        cams[args[1].lower()] = args[2]; cfg.cameras = cams; cfg.save()
+        print(f"camera '{args[1].lower()}' saved ({CONFIG_FILE}). Restart Nova to use it:  ai stop && ai start"); return 0
+    if sub == "remove" and len(args) >= 2:
+        if cams.pop(args[1].lower(), None) is None:
+            print("no such camera"); return 1
+        cfg.cameras = cams; cfg.save(); print("removed (restart Nova)"); return 0
+    if sub == "test" and len(args) >= 2:
+        q = " ".join(args[2:]) or "Describe what you see. Is anyone there?"
+        r = _send({"cmd": "ask", "text": f"Look at the {args[1]} camera and answer: {q}"}, 300)
+        if not r:
+            print("Nova is not running (ai start)"); return 1
+        print(r.get("reply", r)); print("tools:", ", ".join(t["name"] for t in r.get("tools", []))); return 0
+    if not cams:
+        print("no cameras.  ai camera add flat 'rtsp://admin:CODE@192.168.1.2:554/h264/ch1/main/av_stream'"); return 0
+    for k, v in cams.items():
+        host = v.split("@")[-1].split("/")[0]
+        print(f"  {k:12s} {host}")
+    return 0
+
+
 def cmd_update(args):
     """ai update begin | test | apply | rollback | list"""
     from . import update
@@ -867,7 +893,7 @@ COMMANDS = {
     "remember": cmd_remember, "recall": cmd_recall, "facts": cmd_facts, "forget": cmd_forget,
     "reminders": cmd_reminders, "remind": cmd_remind, "hotkeys": cmd_hotkeys, "config": cmd_config,
     "state": cmd_state, "flag": _simple("flag"), "estop": cmd_estop, "chat": cmd_chat, "mic": cmd_mic, "settings": cmd_settings,
-    "model": cmd_model, "shortcut": cmd_shortcut, "shortcuts": cmd_shortcut, "partner": cmd_partner, "update": cmd_update, "discord": cmd_discord, "_supervisor": lambda a: __import__("companion.supervisor", fromlist=["main"]).main(),
+    "model": cmd_model, "shortcut": cmd_shortcut, "shortcuts": cmd_shortcut, "partner": cmd_partner, "update": cmd_update, "discord": cmd_discord, "camera": cmd_camera, "cameras": cmd_camera, "_supervisor": lambda a: __import__("companion.supervisor", fromlist=["main"]).main(),
     "test": lambda args: __import__("companion.selftest", fromlist=["run"]).run(args),
 }
 
