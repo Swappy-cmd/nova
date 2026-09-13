@@ -144,18 +144,23 @@ def discover(account: str, password: str, region: str = "apiieu.ezvizlife.com") 
 
 
 # ---------------------------------------------------------------- room memory
-# The C6N reports no position, but accepts absolute pan/tilt in 0..1. So the
-# layout is a grid of absolute positions, each with what the vision model saw
-# there. y ~ 0.85-1.0 is level on this unit (0.5 looks at the ceiling).
+# The C6N reports no position, its "coordinate" move is click-to-centre on the
+# current picture (not absolute) and the pan has no end stop - measured 13 Sep.
+# So the map is a RING of views taken STEP relative moves apart, each with a
+# tiny grayscale thumbnail. Where the camera points now is found by matching
+# the live frame against those thumbnails; going somewhere = shortest way
+# round the ring, then verify by thumbnail again.
 import json
 from pathlib import Path
 
 from .config import CONFIG_DIR
 
 LAYOUT_FILE = CONFIG_DIR / "camera-layout.json"
-SCAN_X = [0.05, 0.25, 0.45, 0.65, 0.85, 1.0]
-SCAN_Y = [0.85, 1.0]              # level, and slightly down (floor, desk tops)
-SETTLE_S = 3.5                    # the motor needs this long before a frame is sharp
+STEP = 4                # relative `move` commands per stop (~40-45 degrees on this unit)
+STEP_GAP = 0.35         # seconds between commands (the cloud call itself takes ~0.2 s)
+SETTLE_S = 3.0          # after the last command, before a frame is sharp
+MAX_STOPS = 14
+THUMB_W, THUMB_H = 32, 18
 
 
 def load_layout() -> dict:
@@ -167,138 +172,218 @@ def load_layout() -> dict:
 
 def save_layout(data: dict) -> None:
     LAYOUT_FILE.parent.mkdir(parents=True, exist_ok=True)
-    LAYOUT_FILE.write_text(json.dumps(data, indent=2))
+    LAYOUT_FILE.write_text(json.dumps(data))
+
+
+def thumb_of(path) -> list:
+    """32x18 grayscale, 0..255, via ffmpeg (already used for everything else)."""
+    import subprocess as sp
+    r = sp.run(["ffmpeg", "-v", "error", "-i", str(path), "-vf", f"scale={THUMB_W}:{THUMB_H}:flags=area,format=gray",
+                "-f", "rawvideo", "-"], capture_output=True, timeout=15)
+    return list(r.stdout[:THUMB_W * THUMB_H])
+
+
+def similarity(a: list, b: list) -> float:
+    """Normalised correlation of two thumbnails (1 = same view, ~0 = unrelated)."""
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    n = len(a); ma, mb = sum(a) / n, sum(b) / n
+    num = sum((x - ma) * (y - mb) for x, y in zip(a, b))
+    da = sum((x - ma) ** 2 for x in a) ** 0.5; db = sum((y - mb) ** 2 for y in b) ** 0.5
+    return num / (da * db) if da and db else 0.0
 
 
 class RoomMemory:
-    """scan -> layout; point_at(target) -> best remembered position; tidy_check
-    -> per-position comparison with the baseline. `look` is a callable
-    (camera_name, prompt, json_out) -> vision answer, provided by the daemon."""
+    """`frame(camera) -> (name, path) | error str` and `look(name, prompt, json_out) -> str`
+    come from the daemon (RTSP grab and the vision model)."""
 
-    def __init__(self, ezviz: Ezviz, look) -> None:
+    def __init__(self, ezviz: Ezviz, look, frame) -> None:
         self.ezviz = ezviz
         self.look = look
-        self.current: dict = {}           # camera -> (x, y) last commanded
+        self.frame = frame
+        self.at: dict = {}            # camera -> ring index we believe we are at (None = unknown)
 
-    def _settle(self, name: str, x: float, y: float) -> None:
-        """Wait for the motor: ~3 s for a small step, up to 9 s for a full swing
-        (frames taken earlier are motion-blurred and the map ends up wrong)."""
-        px, py = self.current.get(name) or (0.5, 0.9)
-        d = max(abs(x - px), abs(y - py))
-        time.sleep(min(9.0, 3.0 + 7.0 * d))
+    # ---- primitives
+    def _steps(self, cam, direction: str, n: int) -> None:
+        for i in range(n):
+            cam.move(direction, 7)
+            if i < n - 1:
+                time.sleep(STEP_GAP)
+        time.sleep(SETTLE_S)
 
-    # ---- movement with limits
-    def goto(self, camera: str, x: float, y: float, settle: bool = True) -> str:
-        name, cam, _ = self.ezviz._camera(camera)
-        lay = load_layout().get(name, {})
-        for p in lay.get("positions", []):
-            if p.get("outside") and abs(p["x"] - x) < 0.08 and abs(p["y"] - y) < 0.1:
-                return f"not pointing there - that is the window side, outside the flat"
-        x, y = min(1.0, max(0.0, x)), min(1.0, max(0.0, y))
-        cam.move_coordinates(x, y)
-        if settle:
-            self._settle(name, x, y)
-        self.current[name] = (x, y)
-        return f"{name} camera at pan {x:.2f}, tilt {y:.2f}"
+    def _thumb(self, name: str) -> list:
+        got = self.frame(name)
+        if isinstance(got, str):
+            raise RuntimeError(got)
+        _, path = got
+        try:
+            return thumb_of(path)
+        finally:
+            Path(path).unlink(missing_ok=True)
 
-    def nudge(self, camera: str, direction: str, steps: int = 1) -> str:
-        name, _, _ = self.ezviz._camera(camera)
-        x, y = self.current.get(name) or (load_layout().get(name, {}).get("home") or [0.5, 0.9])
-        d = 0.08 * max(1, min(steps, 10))
-        x += {"left": -d, "right": d}.get(direction, 0.0)
-        y += {"up": -d, "down": d}.get(direction, 0.0)
-        return self.goto(camera, x, y, settle=False).replace(" at ", f" moved {direction} to ", 1)
+    def _ring(self, name: str) -> list:
+        return load_layout().get(name, {}).get("stops") or []
+
+    def locate(self, name: str) -> tuple:
+        """(index, similarity) of the stored view that best matches what the camera sees now."""
+        ring = self._ring(name)
+        if not ring:
+            return None, 0.0
+        t = self._thumb(name)
+        best = max(range(len(ring)), key=lambda i: similarity(t, ring[i]["thumb"]))
+        return best, similarity(t, ring[best]["thumb"])
+
+    def goto(self, name: str, cam, idx: int, verify: bool = True) -> float:
+        """Step the shortest way round the ring to `idx`; returns the verification similarity."""
+        ring = self._ring(name); n = len(ring)
+        cur = self.at.get(name)
+        if cur is None:
+            cur, sim = self.locate(name)
+            if sim < 0.6:
+                cur = None
+        if cur is None:
+            # lost: sweep until something matches well
+            for _ in range(n):
+                self._steps(cam, "right", STEP)
+                cur, sim = self.locate(name)
+                if sim >= 0.75:
+                    break
+            else:
+                self.at[name] = None
+                return 0.0
+        d = (idx - cur) % n
+        if d:
+            if d <= n - d:
+                self._steps(cam, "right", d * STEP)
+            else:
+                self._steps(cam, "left", (n - d) * STEP)
+        self.at[name] = idx
+        if not verify:
+            return 1.0
+        got, sim = self.locate(name)
+        if got != idx and sim >= 0.6:
+            # we know where we ended up: one correction
+            self.at[name] = got
+            d = (idx - got) % n
+            if d:
+                if d <= n - d:
+                    self._steps(cam, "right", d * STEP)
+                else:
+                    self._steps(cam, "left", (n - d) * STEP)
+            got, sim = self.locate(name)
+            self.at[name] = idx if got == idx else got
+        return sim
 
     # ---- scan
     def scan(self, camera: str = "", baseline: bool = False) -> str:
         name, cam, _ = self.ezviz._camera(camera)
-        positions, outside = [], 0
-        for y in SCAN_Y:
-            for x in SCAN_X:
-                cam.move_coordinates(x, y); self._settle(name, x, y); self.current[name] = (x, y)
-                ans = self.look(name, (
-                    "Describe this camera view of a small flat for a room map. Reply with JSON only: "
-                    '{"area": "two or three words (e.g. main door, kitchen counter, desk, bed, window)", '
-                    '"objects": ["up to 8 notable things, left to right"], '
-                    '"outside": true if this looks OUT of a window or at the sky/street/building exterior, else false, '
-                    '"tidy": 1-10 (10 = perfectly tidy), "mess": "what is out of place, or empty"}'), True)
-                try:
-                    j = json.loads(ans)
-                except ValueError:
-                    j = {"area": ans[:60], "objects": [], "outside": False, "tidy": None, "mess": ""}
-                p = {"x": x, "y": y, "area": str(j.get("area", ""))[:60], "objects": [str(o)[:40] for o in (j.get("objects") or [])][:8],
-                     "outside": bool(j.get("outside")), "tidy": j.get("tidy"), "mess": str(j.get("mess") or "")[:120]}
-                if p["outside"]:
-                    outside += 1
-                positions.append(p)
-                log.info("scan %s (%.2f, %.2f): %s %s%s", name, x, y, p["area"], p["objects"], " OUTSIDE" if p["outside"] else "")
-        lay = load_layout()
-        prev = lay.get(name, {})
-        entry = {"positions": positions, "scanned": time.strftime("%Y-%m-%d %H:%M"),
-                 "home": prev.get("home") or [0.5, 0.9]}
+        stops = []
+        first = None
+        for k in range(MAX_STOPS):
+            t = self._thumb(name)
+            if first is not None and k >= 3 and similarity(t, first) > 0.9:
+                break                                      # back where we started: the ring is closed
+            if first is None:
+                first = t
+            ans = self.look(name, (
+                "Describe this camera view of a small flat for a room map. Reply with JSON only: "
+                '{"area": "two or three words (e.g. main door, kitchen counter, desk, bed, window)", '
+                '"objects": ["up to 8 notable things, left to right"], '
+                '"outside": true if this looks OUT of a window or at the sky/street/building exterior, else false, '
+                '"tidy": 1-10 (10 = perfectly tidy), "mess": "what is out of place, or empty"}'), True)
+            try:
+                j = json.loads(ans)
+            except ValueError:
+                j = {"area": ans[:60], "objects": [], "outside": False, "tidy": None, "mess": ""}
+            stop = {"i": k, "area": str(j.get("area", ""))[:60], "objects": [str(o)[:40] for o in (j.get("objects") or [])][:8],
+                    "outside": bool(j.get("outside")), "tidy": j.get("tidy"), "mess": str(j.get("mess") or "")[:120], "thumb": t}
+            stops.append(stop)
+            log.info("scan %s stop %d: %s %s%s", name, k, stop["area"], stop["objects"], " OUTSIDE" if stop["outside"] else "")
+            self._steps(cam, "right", STEP)
+        # we are now at stop 0 again (or at MAX_STOPS without closing - still usable as a ring)
+        lay = load_layout(); prev = lay.get(name, {})
+        entry = {"stops": stops, "scanned": time.strftime("%Y-%m-%d %H:%M"), "home": prev.get("home", 0)}
         if baseline or not prev.get("baseline"):
-            entry["baseline"] = {f"{p['x']},{p['y']}": {"objects": p["objects"], "mess": p["mess"], "tidy": p["tidy"]} for p in positions}
+            entry["baseline"] = {str(s["i"]): {"objects": s["objects"], "mess": s["mess"], "tidy": s["tidy"]} for s in stops}
             entry["baseline_at"] = entry["scanned"]
         else:
             entry["baseline"], entry["baseline_at"] = prev["baseline"], prev.get("baseline_at")
-        lay[name] = entry
-        save_layout(lay)
-        hx, hy = entry["home"]
-        cam.move_coordinates(hx, hy); self.current[name] = (hx, hy)
-        areas = [p["area"] for p in positions if not p["outside"] and p["area"]]
+        lay[name] = entry; save_layout(lay)
+        self.at[name] = 0
+        self.goto(name, cam, entry["home"], verify=False)
         seen = []
-        for a in areas:
-            if a.lower() not in [s.lower() for s in seen]:
-                seen.append(a)
-        return (f"scanned the {name} camera's whole range: {len(positions)} views, {outside} looking outside (won't point there). "
-                f"I can see: {', '.join(seen[:12])}." + (" Saved this as the tidy baseline." if "baseline_at" in entry and entry["baseline_at"] == entry["scanned"] else ""))
+        for st in stops:
+            if not st["outside"] and st["area"] and st["area"].lower() not in [x.lower() for x in seen]:
+                seen.append(st["area"])
+        outside = sum(1 for st in stops if st["outside"])
+        return (f"scanned all the way round: {len(stops)} views, {outside} looking outside (I won't point there). "
+                f"I can see: {', '.join(seen[:12])}." + (" Saved this as the tidy baseline." if entry.get("baseline_at") == entry["scanned"] else ""))
 
-    # ---- point at something remembered
+    # ---- use the map
     def point_at(self, camera: str, target: str) -> str:
-        name, _, _ = self.ezviz._camera(camera)
-        lay = load_layout().get(name)
-        if not lay:
+        name, cam, _ = self.ezviz._camera(camera)
+        ring = self._ring(name)
+        if not ring:
             return "I have not scanned the room yet - say 'scan the room' first"
-        words = [w for w in re_words(target) if len(w) > 2]
+        words = [w for w in re_words(target) if len(w) > 2 and w not in ("the", "camera", "towards", "toward", "area")]
         best, score = None, 0
-        for p in lay["positions"]:
-            if p.get("outside"):
+        for st in ring:
+            if st.get("outside"):
                 continue
-            hay = " ".join([p.get("area", ""), *p.get("objects", [])]).lower()
-            s = sum(2 if w in p.get("area", "").lower() else 1 for w in words if w in hay)
-            if s > score:
-                best, score = p, s
+            hay = " ".join([st.get("area", ""), *st.get("objects", [])]).lower()
+            sc = sum(2 if w in st.get("area", "").lower() else 1 for w in words if w in hay)
+            if sc > score:
+                best, score = st, sc
         if not best:
-            return f"nothing in my room map matches '{target}'; I know: " + ", ".join(sorted({p['area'] for p in lay['positions'] if p.get('area') and not p.get('outside')}))
-        self.goto(camera, best["x"], best["y"])
-        return f"pointing the {name} camera at {best['area']} ({', '.join(best['objects'][:4])})"
+            known = sorted({st["area"] for st in ring if st.get("area") and not st.get("outside")})
+            return f"nothing in my room map matches '{target}'; I know: {', '.join(known)}"
+        sim = self.goto(name, cam, best["i"])
+        note = "" if sim >= 0.6 else " (I may be off - say 'scan the room' if the camera was moved by hand)"
+        return f"pointing the {name} camera at {best['area']} ({', '.join(best['objects'][:4])}){note}"
+
+    def nudge(self, camera: str, direction: str, steps: int = 1) -> str:
+        name, cam, _ = self.ezviz._camera(camera)
+        n = max(1, min(int(steps or 1), 10))
+        for i in range(n):
+            cam.move(direction, 5)
+            if i < n - 1:
+                time.sleep(STEP_GAP)
+        self.at[name] = None                       # position now unknown; the next goto re-localises
+        return f"moved the {name} camera {direction}" + (f" x{n}" if n > 1 else "")
 
     def home(self, camera: str = "") -> str:
-        name, _, _ = self.ezviz._camera(camera)
-        hx, hy = load_layout().get(name, {}).get("home") or [0.5, 0.9]
-        return self.goto(camera, hx, hy, settle=False).replace(" at ", " back home at ", 1)
+        name, cam, _ = self.ezviz._camera(camera)
+        if not self._ring(name):
+            return "no room map yet - say 'scan the room' first"
+        h = load_layout().get(name, {}).get("home", 0)
+        self.goto(name, cam, h)
+        return f"{name} camera back at its home view ({self._ring(name)[h]['area']})"
 
     def set_home(self, camera: str = "") -> str:
-        name, _, _ = self.ezviz._camera(camera)
-        x, y = self.current.get(name) or (0.5, 0.9)
-        lay = load_layout(); lay.setdefault(name, {"positions": []})["home"] = [x, y]; save_layout(lay)
-        return f"home position for the {name} camera is now pan {x:.2f}, tilt {y:.2f}"
+        name, cam, _ = self.ezviz._camera(camera)
+        ring = self._ring(name)
+        if not ring:
+            return "no room map yet - say 'scan the room' first"
+        idx, sim = self.locate(name)
+        if sim < 0.6:
+            return "I can't match the current view to my map; point at something I know first"
+        lay = load_layout(); lay[name]["home"] = idx; save_layout(lay); self.at[name] = idx
+        return f"home view for the {name} camera is now: {ring[idx]['area']}"
 
-    # ---- tidy check
     def tidy_check(self, camera: str = "") -> str:
         name, cam, _ = self.ezviz._camera(camera)
         lay = load_layout().get(name)
-        if not lay:
+        if not lay or not lay.get("stops"):
             return "scan the room first so I know what tidy looks like"
         base = lay.get("baseline", {})
         findings, scores = [], []
-        for p in lay["positions"]:
-            if p.get("outside"):
+        for st in lay["stops"]:
+            if st.get("outside"):
                 continue
-            b = base.get(f"{p['x']},{p['y']}", {})
-            cam.move_coordinates(p["x"], p["y"]); self._settle(name, p["x"], p["y"]); self.current[name] = (p["x"], p["y"])
+            self.goto(name, cam, st["i"], verify=False)
+            b = base.get(str(st["i"]), {})
             ans = self.look(name, (
-                f"This view normally shows: {', '.join(b.get('objects') or p['objects'])}. "
+                f"This view normally shows: {', '.join(b.get('objects') or st['objects'])}. "
                 "Compared with that, is anything out of place, left on the floor, piled up, or dirty? Reply with JSON only: "
                 '{"tidy": 1-10, "issues": ["short items, empty if fine"]}'), True)
             try:
@@ -306,15 +391,17 @@ class RoomMemory:
             except ValueError:
                 j = {"tidy": None, "issues": [ans[:80]]}
             if j.get("tidy") is not None:
-                scores.append(float(j["tidy"]))
+                try:
+                    scores.append(float(j["tidy"]))
+                except (TypeError, ValueError):
+                    pass
             for it in (j.get("issues") or [])[:3]:
-                findings.append(f"{p['area']}: {str(it)[:60]}")
-        self.home(camera)
+                findings.append(f"{st['area']}: {str(it)[:60]}")
+        self.goto(name, cam, lay.get("home", 0), verify=False)
         avg = sum(scores) / len(scores) if scores else None
         verdict = "tidy" if avg and avg >= 7.5 else "a bit messy" if avg and avg >= 5 else "messy"
         return (f"the room looks {verdict}" + (f" ({avg:.0f}/10)" if avg else "") + ". "
                 + ("; ".join(findings[:6]) if findings else "Nothing out of place that I can see."))
-
 
     # ---- one entry point for the tool
     def control(self, action: str, camera: str = "", value: str = "", steps: int = 1) -> str:
