@@ -53,6 +53,24 @@ def ensure_local_ai() -> None:
     raise VideoError("could not start Local AI: " + (r.stdout + r.stderr).strip()[-300:])
 
 
+def _lower_priority() -> None:
+    """Local AI's server and everything it spawns for a render (Manim, ffmpeg,
+    its Kokoro) go to nice 15 / idle I/O, so Nova's voice and whatever the user
+    is playing keep the CPU. A render runs a little longer; nobody hears it."""
+    try:
+        out = subprocess.run(["ss", "-ltnpH", "sport = :8760"], capture_output=True, text=True, timeout=5).stdout
+        pids = set(re.findall(r"pid=(\d+)", out))
+        for pid in pids:
+            kids = subprocess.run(["pgrep", "-P", pid], capture_output=True, text=True, timeout=5).stdout.split()
+            for p in [pid, *kids]:
+                subprocess.run(["renice", "-n", "15", "-p", p], capture_output=True, timeout=5)
+                subprocess.run(["ionice", "-c", "3", "-p", p], capture_output=True, timeout=5)
+        if pids:
+            log.info("video: Local AI (pid %s) at low priority for the render", ",".join(sorted(pids)))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log.warning("could not lower Local AI priority: %s", exc)
+
+
 def _post(path: str, body: dict, timeout: float) -> dict:
     r = httpx.post(f"{BASE}{path}", json=body, timeout=timeout)
     if r.status_code != 200:
@@ -141,6 +159,7 @@ def make(notes: str, title: str, model: str, voice: str, quality: str = "m",
     or "" for Local AI's default (its config/cli.toml default_model)."""
     say = progress or (lambda s: None)
     ensure_local_ai()
+    _lower_priority()
     proj = _post("/api/video/projects", {"notes": notes, "title": title, "source": "companion"}, 30)
     pid = proj["id"]
     say("writing the scene")
