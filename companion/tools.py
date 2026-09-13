@@ -210,17 +210,19 @@ def _camera(ctx, question: str, camera: str = ""):
     return ctx.look_at_camera(question, camera or "")
 
 
-@tool("camera_control", "Operate a home camera: action 'move' (value: left/right/up/down, steps 1-10), "
-      "'night_vision' / 'sleep' / 'privacy' / 'audio' / 'auto_track' / 'motion_alerts' (value on/off, or empty to ask), "
-      "'siren' (sound the camera's alarm; value 'stop' to stop), 'events' (recent motion/alarm events), 'status'. "
-      "To SEE through the camera use look_at_camera instead.",
-      {"action": {"type": "string", "enum": ["move", "night_vision", "sleep", "privacy", "audio", "auto_track",
-                                             "motion_alerts", "siren", "events", "status"]},
+@tool("camera_control", "Operate a home camera. action: 'move' (value left/right/up/down, steps 1-10); "
+      "'point_at' (value: a thing or area from the room map, e.g. 'the main door', 'the desk' - works even if it is not "
+      "in view now); 'scan' (sweep the whole room, remember what is where; value 'baseline' = this is how tidy it should be); "
+      "'tidy_check' (compare the room with the baseline: is it messy, what is out of place); 'home' / 'set_home'; "
+      "'night_vision' / 'sleep' / 'privacy' / 'audio' / 'auto_track' / 'motion_alerts' (value on/off); 'siren' ('stop' to stop); "
+      "'events' (recent motion); 'status'. To just SEE the current view use look_at_camera.",
+      {"action": {"type": "string", "enum": ["move", "point_at", "scan", "tidy_check", "home", "set_home", "night_vision",
+                                             "sleep", "privacy", "audio", "auto_track", "motion_alerts", "siren", "events", "status"]},
        "value": {"type": "string"}, "steps": {"type": "integer"}, "camera": {"type": "string"}}, ["action"])
 def _camera_control(ctx, action: str, value: str = "", steps: int = 1, camera: str = ""):
     if SELFTEST:
         return f"(self-test) would {action} {value} on camera {camera or '(default)'}"
-    return ctx.ezviz.control(action, camera or "", value or "", int(steps or 1))
+    return ctx.room.control(action, camera or "", value or "", int(steps or 1))
 
 
 _TARGET = {"type": "string", "description": "What to aim at, in words, as a person would say it: 'the Me avatar "
