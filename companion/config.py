@@ -71,6 +71,8 @@ class Config:
     greet: bool = True                 # say a short line when started (proves audio works)
     allow_shell: bool = True           # run_command tool
     allow_control: bool = True         # keyboard/mouse tools
+    discord_token: str = ""            # ai discord setup - Nova on your phone through a private Discord bot
+    discord_owner_id: str = ""         # set by pairing (ai discord pair); the only user the bot listens to
     verify_pointer: bool = True        # after moving to a described target, look again and correct once
     web_search: bool = True
 
