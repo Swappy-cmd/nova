@@ -107,14 +107,22 @@ class Devices:
 
     def open(self) -> None:
         if self.portal:
-            try:
-                self.desktop.frame(Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "companion-probe.png")
-                log.info("input via desktop portal (%dx%d)", *self.desktop.size)
-                return
-            except Exception as exc:
-                log.warning("portal input unavailable (%s); falling back to uinput", exc)
-                self.desktop = None
+            # Opened lazily on the first look/click, not here: while the portal
+            # session is open GNOME Shell streams the screen continuously (~17%
+            # CPU on the compositor plus GPU work), which on this laptop is a
+            # constant heater. If the portal turns out to be unavailable the
+            # first action raises ControlError and we fall back to uinput then.
+            log.info("input via desktop portal (opens on first use)")
+            return
         self._open_uinput()
+
+    def _portal_failed(self, exc: Exception) -> None:
+        log.warning("portal input unavailable (%s); falling back to uinput", exc)
+        self.desktop = None
+        try:
+            self._open_uinput()
+        except Exception as exc2:
+            log.warning("uinput unavailable too: %s", exc2)
 
     def _open_uinput(self) -> None:
         from evdev import UInput, AbsInfo, ecodes as e
