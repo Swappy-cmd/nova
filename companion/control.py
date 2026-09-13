@@ -253,15 +253,23 @@ class Devices:
         self.activity.note_injection()
         time.sleep(0.05)
 
-    def move_px(self, x: float, y: float, duration: float = 0.0) -> None:
-        """Absolute move in screen-feed pixels; optional smooth glide."""
+    def move_px(self, x: float, y: float, duration: Optional[float] = None) -> None:
+        """Absolute move in screen-feed pixels. Always a glide, never a jump:
+        duration scales with distance (a short hop ~0.3 s, across the screen
+        ~1 s) so the user can follow the pointer and interrupt if it heads the
+        wrong way. `duration=0` forces an instant move."""
         if not self.portal:
             w, h = 1600, 900
             self.move_to(x / w, y / h); return
+        W, H = self.desktop.size
+        x = min(max(0.0, x), max(0.0, W - 1)); y = min(max(0.0, y), max(0.0, H - 1))
         try:
-            if duration > 0 and self._last_px:
-                x0, y0 = self._last_px
-                steps = max(2, int(duration / 0.02))
+            x0, y0 = self._last_px or (W / 2, H / 2)
+            dist = ((x - x0) ** 2 + (y - y0) ** 2) ** 0.5
+            if duration is None:
+                duration = min(1.0, 0.25 + dist / 2500.0)
+            if duration > 0 and dist > 2:
+                steps = max(4, int(duration / 0.016))
                 for i in range(1, steps + 1):
                     t = i / steps; t = t * t * (3 - 2 * t)          # ease in/out
                     self.desktop.move(x0 + (x - x0) * t, y0 + (y - y0) * t)
@@ -273,6 +281,13 @@ class Devices:
         self._last_px = (x, y)
         self.activity.note_injection()
         time.sleep(0.03)
+
+    def forget_position(self) -> None:
+        """The human moved the mouse: our idea of where the pointer is, is stale."""
+        self._last_px = None
+
+    def position(self):
+        return self._last_px
 
     _last_px = None
 
@@ -306,20 +321,26 @@ class Devices:
             time.sleep(0.08)
 
     def scroll(self, clicks: int) -> None:
-        """Positive = down."""
+        """Positive = down. Wheel clicks are sent one at a time, paced like a
+        human flick, so every app registers each one (a burst of 10 in 1 ms is
+        what made scrolling feel like nothing happened)."""
+        clicks = int(max(-40, min(40, clicks)))
         if self.portal:
             try:
-                self.desktop.scroll(0, int(clicks))
+                for i in range(abs(clicks)):
+                    self.desktop.scroll(0, 1 if clicks > 0 else -1)
+                    self.activity.note_injection()
+                    time.sleep(0.06 if i < 3 else 0.04)
             except RuntimeError as exc:
                 raise ControlError(str(exc))
-            self.activity.note_injection()
+            time.sleep(0.15)                       # let smooth-scrolling settle before a screenshot
             return
         from evdev import ecodes as e
         step = -1 if clicks > 0 else 1
-        for _ in range(abs(int(clicks))):
+        for _ in range(abs(clicks)):
             with self._lock:
                 self._mouse.write(e.EV_REL, e.REL_WHEEL, step)
                 self._mouse.write(e.EV_REL, e.REL_WHEEL_HI_RES, step * 120)
                 self._mouse.syn()
             self.activity.note_injection()
-            time.sleep(0.04)
+            time.sleep(0.05)

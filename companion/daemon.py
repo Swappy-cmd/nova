@@ -35,7 +35,7 @@ from .config import Config, CONFIG_DIR, DB, LOGFILE, PIDFILE, RUNTIME_DIR, SOCKE
 from .control import ControlError, Devices, Guard
 from .llm import LlmError, Ollama
 from .memory import Memory
-from .screen import LiveScreen, ScreenError, as_base64_png, display_off, mean_brightness, screenshot
+from .screen import LiveScreen, ScreenError, as_base64_png, crop_base64_png, display_off, mean_brightness, png_size, screenshot
 from .speaker import Speaker
 from .state import State
 from .macros import Macros
@@ -88,6 +88,10 @@ _INTENT_TOOLS = [
      {"open_app"}),
     (re.compile(r"\b(look at|check|read|see)\b.{0,20}\bscreen\b|\bwhat('s| is) on (my|the) screen\b", re.I),
      {"look_at_screen"}),
+    (re.compile(r"\b(hover|mouse over|move (the )?(mouse|cursor|pointer))\b", re.I), {"move_mouse"}),
+    (re.compile(r"\b(click|tap|double[- ]click|right[- ]click|press)\b.{0,30}\b(button|icon|link|avatar|tab|menu|on|the)\b", re.I),
+     {"click_at", "press_keys"}),
+    (re.compile(r"\bscroll\b", re.I), {"scroll"}),
     (re.compile(r"\b(i(?:'m| am) (now )?(working on|doing|starting|focus(ing|ed) on|stuck on|waiting (for|on)|done with|finished with)|"
                 r"i (just )?(started|finished|completed|submitted|gave up on)|note where (i|we) left off|(add|put) (this|that|it) to my (tasks|priorities|list))\b", re.I),
      {"update_state"}),
@@ -313,6 +317,7 @@ class Daemon:
 
     def _on_freeze(self, frozen: bool) -> None:
         if frozen:
+            self.devices.forget_position()      # the human moved the mouse; glide from the centre next time
             notify(self.cfg, f"{self.cfg.name}: paused", "you're using the computer - I'll wait", 2000)
 
     def status(self) -> dict:
@@ -584,7 +589,13 @@ class Daemon:
             "ask once, then store the answer (`set_app_alias`, or `remember` with kind preference) so you never ask "
             "again. Once confirmed, do all the steps without narrating each one; look at the screen between steps "
             "to check; report only the result or a problem. If the user starts using the mouse or keyboard you "
-            "pause automatically. Single-step requests ('open ZapZap', 'press enter') need no plan - just do them.",
+            "pause automatically. Single-step requests ('open ZapZap', 'press enter') need no plan - just do them. "
+            "MOUSE: to click or hover on something, call `click_at` / `move_mouse` with `target` = the thing in the "
+            "user's words ('the avatar at the top right'); Nova finds it, moves there, checks it landed. Do exactly "
+            "what was asked - 'hover' means move_mouse, not click; 'scroll the feed' means scroll with that target. "
+            "Never guess coordinates. If a tool answers 'could not see X', say so plainly and ask, do not pretend it worked. "
+            "Prefer the keyboard when there is a reliable key: ctrl+l for the address bar, ctrl+f to find text, "
+            "then type_text and press_keys.",
         ]
         about = CONFIG_DIR / "about-me.md"
         if about.exists():
@@ -967,7 +978,16 @@ class Daemon:
         self._confirm = None
         return ans
 
-    def look_at_screen(self, question: str) -> str:
+    # ------------------------------------------------------------ screen + pointer
+    # The vision model places things on a 0..1000 grid of whatever image it is
+    # shown (that is how the Qwen VL family is trained; asking for "pixels"
+    # yields the same numbers mislabelled - a 1600x900 screenshot came back
+    # with y=935). Every coordinate that reaches the pointer is converted here,
+    # once, into screen-feed pixels; the chat model never handles raw numbers.
+    GRID = 1000.0
+
+    def _grab_frame(self):
+        """Fresh full-resolution frame -> Path, or an error string."""
         if display_off():
             return "the display is off or blank right now; there is nothing on screen to see"
         path = RUNTIME_DIR / "frame.png"
@@ -977,48 +997,216 @@ class Daemon:
                 path = screenshot()
             except ScreenError as exc:
                 return f"could not capture the screen: {exc}"
+        # ffmpeg reports limited-range luma: pure black is 16, not 0.
+        if (mean_brightness(path) or 99.0) < 16.5:
+            path.unlink(missing_ok=True)
+            return "the display is off or blank right now; there is nothing on screen to see"
+        return path
+
+    def _vision(self, prompt: str, b64: str, num_predict: int = 500, json_out: bool = False) -> str:
+        model = self.cfg.vision_model or self.cfg.model
+        desc = ""
+        for chunk in Ollama(self.cfg.ollama, model, self.cfg.keep_alive).chat_stream(
+                [{"role": "user", "content": prompt}], images_for_last=[b64],
+                options={"num_predict": num_predict, "temperature": 0}, format_json=json_out):
+            desc += chunk.get("content", "")
+        return desc.strip()
+
+    _NUM_PAIR = re.compile(r"\(\s*(\d{1,4})\s*,\s*(\d{1,4})\s*\)")
+    _BBOX = re.compile(r"bbox(?:_2d)?\W{0,4}\[\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\]", re.I)
+
+    def _grid_to_px(self, gx: float, gy: float, img_w: int, img_h: int, W: int, H: int):
+        """A point the model gave for an img_w x img_h image -> screen pixels.
+        Numbers above the grid can only be pixels of the image it saw."""
+        if gx > self.GRID or gy > self.GRID:
+            return gx * W / max(img_w, 1), gy * H / max(img_h, 1)
+        return gx / self.GRID * W, gy / self.GRID * H
+
+    def look_at_screen(self, question: str) -> str:
+        path = self._grab_frame()
+        if isinstance(path, str):
+            return path
         try:
-            # ffmpeg reports limited-range luma: pure black is 16, not 0.
-            if (mean_brightness(path) or 99.0) < 16.5:
-                return "the display is off or blank right now; there is nothing on screen to see"
             b64, w, h = as_base64_png(path)
         finally:
-            try:
-                path.unlink()
-            except OSError:
-                pass
+            path.unlink(missing_ok=True)
+        W, H = self.devices.screen_size() or (0, 0)
+        if not (W and H):
+            W, H = w, h
         self._last_shot = (w, h)
-        model = self.cfg.vision_model or self.cfg.model
-        prompt = (f"This is a {w}x{h} screenshot of the user's screen. {question}\n"
-                  "Answer concretely. If asked to find something clickable, give its pixel coordinates as (x, y).")
+        prompt = (f"This is a screenshot of the user's screen. {question}\n"
+                  "Answer concretely. If asked to find something clickable, give its position on a 0-1000 grid "
+                  "of this image as (x, y) - x from the left edge, y from the top.")
         try:
-            desc = ""
-            for chunk in Ollama(self.cfg.ollama, model, self.cfg.keep_alive).chat_stream(
-                    [{"role": "user", "content": prompt}], images_for_last=[b64],
-                    options={"num_predict": 500}):
-                desc += chunk.get("content", "")
+            desc = self._vision(prompt, b64)
         except LlmError as exc:
             return f"vision model failed: {exc}"
-        return desc.strip() or "(the vision model returned nothing)"
+        if not desc:
+            return "(the vision model returned nothing)"
+        # Convert what it said into screen pixels so click_at/move_mouse can use them directly.
+        def pair(m):
+            px, py = self._grid_to_px(float(m.group(1)), float(m.group(2)), w, h, W, H)
+            return f"({int(px)}, {int(py)})"
+        def bbox(m):
+            x1, y1, x2, y2 = (float(g) for g in m.groups())
+            px, py = self._grid_to_px((x1 + x2) / 2, (y1 + y2) / 2, w, h, W, H)
+            return f"at ({int(px)}, {int(py)})"
+        return self._BBOX.sub(bbox, self._NUM_PAIR.sub(pair, desc))
 
-    def click_at(self, x: float, y: float, button: str, count: int) -> str:
+    def _parse_point(self, text: str):
+        """(x, y, found) from a JSON-ish answer. found=False when the model says so."""
+        found = not re.search(r'"found"\s*:\s*false', text, re.I)
+        m = re.search(r'"x"\s*:\s*(-?\d+(?:\.\d+)?)\D+?"y"\s*:\s*(-?\d+(?:\.\d+)?)', text, re.S)
+        if not m:
+            mb = self._BBOX.search(text)
+            if mb:
+                x1, y1, x2, y2 = (float(g) for g in mb.groups())
+                return (x1 + x2) / 2, (y1 + y2) / 2, found
+            mp = self._NUM_PAIR.search(text)
+            if not mp:
+                return None, None, False
+            return float(mp.group(1)), float(mp.group(2)), found
+        return float(m.group(1)), float(m.group(2)), found
+
+    def locate(self, target: str):
+        """Where `target` is on screen, in screen pixels: a coarse pass on the
+        whole screen, then a zoomed pass on a crop around the first answer so
+        small things (an avatar, a checkbox) land within a few pixels.
+        Returns (px, py) or an error string."""
+        path = self._grab_frame()
+        if isinstance(path, str):
+            return path
+        try:
+            W, H = self.devices.screen_size() or (0, 0)
+            b64, w, h = as_base64_png(path)
+            if not (W and H):
+                W, H = w, h
+            ask = (f"Find this on the screenshot: {target}.\n"
+                   'Reply with JSON only: {"found": true or false, "x": 0-1000, "y": 0-1000, "what": "one short phrase"} '
+                   "where x, y is the centre of it on a 0-1000 grid of this image (x from the left edge, y from the top). "
+                   "If it is not visible, found is false.")
+            try:
+                ans = self._vision(ask, b64, num_predict=120, json_out=True)
+            except LlmError as exc:
+                return f"vision model failed: {exc}"
+            gx, gy, found = self._parse_point(ans)
+            if gx is None or not found:
+                log.info("locate %r: not found (%s)", target, ans[:120])
+                return f"could not see '{target}' on the screen"
+            px, py = self._grid_to_px(gx, gy, w, h, W, H)
+            log.info("locate %r: coarse (%d, %d)", target, px, py)
+            # zoom in around the first answer and ask again
+            try:
+                fw, fh = png_size(path)
+                cb64, cw_img, ch_img, (x0, y0, cw, ch) = crop_base64_png(path, px * fw / W, py * fh / H)
+                ans2 = self._vision(ask.replace("the screenshot", "this zoomed-in part of the screen"), cb64,
+                                    num_predict=120, json_out=True)
+                gx2, gy2, found2 = self._parse_point(ans2)
+                if gx2 is not None and found2:
+                    fx, fy = gx2 / self.GRID, gy2 / self.GRID
+                    if gx2 > self.GRID or gy2 > self.GRID:
+                        fx, fy = gx2 / cw_img, gy2 / ch_img
+                    px = (x0 + fx * cw) * W / fw
+                    py = (y0 + fy * ch) * H / fh
+                    log.info("locate %r: refined (%d, %d)", target, px, py)
+            except (subprocess.CalledProcessError, LlmError, OSError) as exc:
+                log.warning("locate refine failed: %s", exc)
+            return px, py
+        finally:
+            path.unlink(missing_ok=True)
+
+    def _verify_pointer(self, target: str, px: float, py: float):
+        """After a move: look at a zoomed crop (the cursor is embedded in the
+        feed) and ask whether the pointer tip is on the target. Returns
+        (ok, corrected_px, corrected_py)."""
+        path = self._grab_frame()
+        if isinstance(path, str):
+            return True, px, py
+        try:
+            W, H = self.devices.screen_size() or (0, 0)
+            fw, fh = png_size(path)
+            if not (W and H):
+                W, H = fw, fh
+            cb64, cw_img, ch_img, (x0, y0, cw, ch) = crop_base64_png(path, px * fw / W, py * fh / H, frac=0.15)
+            ask = (f"This is a zoomed-in part of the screen with the mouse pointer visible. Is the TIP of the mouse "
+                   f"pointer on this: {target}?\n"
+                   'Reply with JSON only: {"on_target": true or false, "x": 0-1000, "y": 0-1000} where x, y is the '
+                   "centre of the target on a 0-1000 grid of this image (x from the left, y from the top).")
+            ans = self._vision(ask, cb64, num_predict=80, json_out=True)
+            ok = bool(re.search(r'"on_target"\s*:\s*true', ans, re.I))
+            gx, gy, _ = self._parse_point(ans)
+            if ok or gx is None:
+                return ok, px, py
+            fx, fy = (gx / cw_img, gy / ch_img) if (gx > self.GRID or gy > self.GRID) else (gx / self.GRID, gy / self.GRID)
+            return False, (x0 + fx * cw) * W / fw, (y0 + fy * ch) * H / fh
+        except (subprocess.CalledProcessError, LlmError, OSError) as exc:
+            log.warning("verify pointer failed: %s", exc)
+            return True, px, py
+        finally:
+            path.unlink(missing_ok=True)
+
+    def point_at(self, x=None, y=None, target: str = "") -> str:
+        """Put the pointer on a target described in words, or on screen pixels
+        (fractions 0..1 also accepted). Glides there; when a target was given,
+        checks it landed and corrects once. Returns a status line, or raises
+        ControlError."""
         if not self.cfg.allow_control:
-            return "mouse control is disabled"
-        w, h = self.devices.screen_size()
-        if not (w and h):
-            w, h = self._last_shot or (1600, 900)
-        if x <= 1.0 and y <= 1.0:
-            px, py = x * w, y * h
-        elif self._last_shot and self._last_shot != (w, h):
-            px, py = x * w / self._last_shot[0], y * h / self._last_shot[1]   # model saw a downscaled image
+            raise ControlError("mouse control is disabled (ai config allow_control true)")
+        W, H = self.devices.screen_size() or (0, 0)
+        if target:
+            res = self.locate(target)
+            if isinstance(res, str):
+                raise ControlError(res)
+            px, py = res
+        elif x is None or y is None:
+            raise ControlError("say what to point at (target), or give x and y")
         else:
-            px, py = x, y
+            x, y = float(x), float(y)
+            if x <= 1.0 and y <= 1.0 and W:
+                px, py = x * W, y * H
+            elif W and self._last_shot and (x > W or y > H):
+                px, py = x * W / self._last_shot[0], y * H / self._last_shot[1]   # pixels of the small image
+            else:
+                px, py = x, y
         self.guard.check()
-        self.devices.move_px(px, py, duration=0.15)
-        time.sleep(0.1)
+        self.devices.move_px(px, py)
+        note = ""
+        if target and self.cfg.verify_pointer:
+            time.sleep(0.2)
+            ok, cx, cy = self._verify_pointer(target, px, py)
+            if not ok and (abs(cx - px) > 2 or abs(cy - py) > 2):
+                log.info("pointer not on %r, correcting (%d, %d) -> (%d, %d)", target, px, py, cx, cy)
+                self.guard.check()
+                self.devices.move_px(cx, cy)
+                px, py = cx, cy
+                note = " (adjusted after checking)"
+            elif not ok:
+                note = " (could not confirm it is exactly on it)"
+        return f"pointer on {target or 'the point'} at ({int(px)}, {int(py)}){note}"
+
+    def click_at(self, x=None, y=None, button: str = "left", count: int = 1, target: str = "") -> str:
+        where = self.point_at(x, y, target)
+        time.sleep(0.12)
         self.guard.check()
         self.devices.click(button, count)
-        return f"clicked {button} at ({int(px)}, {int(py)})"
+        return where.replace("pointer on", f"clicked {button} on", 1)
+
+    def scroll_at(self, amount: int, target: str = "") -> str:
+        """Scroll where it makes sense: over the target if given, else where
+        the pointer already is, else the middle of the screen (scrolling
+        happens under the pointer; a pointer parked on the panel scrolls nothing)."""
+        if not self.cfg.allow_control:
+            raise ControlError("mouse control is disabled (ai config allow_control true)")
+        if target:
+            self.point_at(target=target)
+        elif self.devices.position() is None:
+            W, H = self.devices.screen_size() or (0, 0)
+            if W and H:
+                self.guard.check()
+                self.devices.move_px(W / 2, H / 2)
+        self.guard.check()
+        self.devices.scroll(int(amount))
+        return f"scrolled {'down' if amount > 0 else 'up'} {abs(int(amount))} clicks" + (f" over {target}" if target else "")
 
     def _compact_history(self, keep_recent: int = 8, stub_len: int = 200) -> None:
         """Old tool outputs (file contents, search results) stay in the context

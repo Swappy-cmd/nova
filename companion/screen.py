@@ -61,10 +61,33 @@ def as_base64_png(path: Path, max_side: int = 1600) -> Tuple[str, int, int]:
     return data, w, h
 
 
-def _png_size(p: Path) -> Tuple[int, int]:
+def crop_base64_png(path: Path, cx: float, cy: float, frac: float = 0.2,
+                    out_side: int = 1024) -> Tuple[str, int, int, Tuple[int, int, int, int]]:
+    """A zoomed crop around (cx, cy) - `frac` of the screen width/height on
+    each side, upscaled to `out_side` wide so small targets (a 32 px avatar)
+    become large enough for the vision model to place precisely. Returns
+    (b64, w, h, (x0, y0, cw, ch)) where the last tuple is the crop rectangle
+    in the source image's pixels."""
+    W, H = _png_size(path)
+    cw, ch = max(64, int(W * frac)), max(64, int(H * frac))
+    x0 = int(min(max(0, cx - cw / 2), max(0, W - cw)))
+    y0 = int(min(max(0, cy - ch / 2), max(0, H - ch)))
+    out = path.with_suffix(".crop.png")
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(path),
+                    "-vf", f"crop={cw}:{ch}:{x0}:{y0},scale={out_side}:-2:flags=lanczos", str(out)], check=True)
+    w, h = _png_size(out)
+    data = base64.b64encode(out.read_bytes()).decode()
+    out.unlink(missing_ok=True)
+    return data, w, h, (x0, y0, cw, ch)
+
+
+def png_size(p: Path) -> Tuple[int, int]:
     with open(p, "rb") as f:
         head = f.read(24)
     return int.from_bytes(head[16:20], "big"), int.from_bytes(head[20:24], "big")
+
+
+_png_size = png_size
 
 
 def screen_size(path: Path) -> Tuple[int, int]:
