@@ -57,7 +57,7 @@ class EchoCancel:
         for line in _pactl("list", "short", "modules").stdout.splitlines():
             if "module-echo-cancel" in line and AEC_SRC in line:
                 _pactl("unload-module", line.split()[0])
-        subprocess.run(["pkill", "-f", f"pw-cli.*{AEC_SRC}"], capture_output=True)
+        subprocess.run(["pkill", "-f", "^pw-cli -m load-module libpipewire-module-echo-cancel"], capture_output=True)
         b = lambda v: "true" if v else "false"
         capture = f"capture.props = {{ target.object = \"{source_master}\" }} " if source_master else ""
         spec = (f"{{ node.latency = {AEC_BLOCK}/48000 library.name = aec/libspa-aec-webrtc "

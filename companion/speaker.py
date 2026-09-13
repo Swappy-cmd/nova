@@ -11,10 +11,11 @@ import logging
 import queue
 import re
 import threading
+import time
 from typing import Callable, Optional
 
 from .audio import Player
-from .speech import Kokoro, SpeechError, to_pcm16
+from .speech import Kokoro, OUT_RATE, SpeechError, to_pcm16
 
 log = logging.getLogger("companion.speaker")
 
@@ -158,27 +159,54 @@ class Speaker:
         self.speaking.set()
         if self._on_state:
             self._on_state(True)
+        # Two stages so the stream never runs dry: a synth thread turns sentences
+        # into PCM ahead of time; this thread feeds the player continuously and
+        # pads with silence while the next sentence is still being made. Before,
+        # synthesis happened between writes, so whenever the GPU was slow (the
+        # LLM still generating, a render running) the stream underran and the
+        # user heard cuts and pops "like a loose aux cable".
+        pcm_q: "queue.Queue" = queue.Queue()
+        END, IDLE = object(), object()
+
+        def synth_loop():
+            try:
+                while not stop.is_set():
+                    try:
+                        item = q.get(timeout=0.3)
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        pcm_q.put(END); continue
+                    try:
+                        for audio in self.tts.synth(item, self._voice(), self._speed()):
+                            if stop.is_set():
+                                return
+                            pcm_q.put(to_pcm16(audio))
+                    except SpeechError as exc:
+                        log.error("tts: %s", exc)
+            finally:
+                pcm_q.put(IDLE)
+        threading.Thread(target=synth_loop, name="tts", daemon=True).start()
+
+        silence = b"\x00" * (OUT_RATE * 20 // 1000 * 2)     # 20 ms
+        last_end = None
         try:
             while not stop.is_set():
                 try:
-                    item = q.get(timeout=0.3)
+                    chunk = pcm_q.get(timeout=0.02)
                 except queue.Empty:
+                    if last_end is not None and time.monotonic() - last_end > 1.5:
+                        break                                   # utterance over, nothing new: close
+                    if not player.write(silence):               # keep the stream fed
+                        return
                     continue
-                if item is None:
-                    # utterance ended; keep the player open briefly for the next one
-                    try:
-                        nxt = q.get(timeout=1.5)
-                    except queue.Empty:
-                        break
-                    if nxt is None:
-                        break
-                    item = nxt
-                try:
-                    for audio in self.tts.synth(item, self._voice(), self._speed()):
-                        if stop.is_set() or not player.write(to_pcm16(audio)):
-                            return
-                except SpeechError as exc:
-                    log.error("tts: %s", exc)
+                if chunk is IDLE:
+                    break
+                if chunk is END:
+                    last_end = time.monotonic(); continue
+                last_end = None
+                if not player.write(chunk):
+                    return
             if not stop.is_set():
                 player.close()
         finally:
