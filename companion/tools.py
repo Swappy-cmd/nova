@@ -252,7 +252,7 @@ def _press(ctx, keys: str):
 
 @tool("scroll", "Scroll the mouse wheel. amount: positive = down, negative = up, in wheel clicks (3 = a little, "
       "10 = a screenful). Scrolling happens under the pointer: give `target` (e.g. 'the LinkedIn feed', 'the chat "
-      "list on the left') to scroll a particular area; without it the current pointer position is used.",
+      "list on the left') only when the user names a particular area; otherwise leave target out.",
       {"amount": {"type": "integer"}, "target": _TARGET}, ["amount"], needs="allow_control")
 def _scroll(ctx, amount: int, target: str = ""):
     if SELFTEST:
