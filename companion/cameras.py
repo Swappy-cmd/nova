@@ -68,8 +68,8 @@ class Ezviz:
         serial = serials.get(key)
         if serial is None:
             hit = next((k for k in serials if key and (key in k or k in key)), None)
-            if hit is None and len(serials) == 1:
-                hit = next(iter(serials))
+            if hit is None and len(set(serials.values())) == 1:
+                hit = next(iter(serials))                 # one physical camera, however many names
             if hit is None:
                 raise ValueError(f"unknown camera '{name}'; I have: {', '.join(serials) or 'none (ai camera login)'}")
             key, serial = hit, serials[hit]
