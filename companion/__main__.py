@@ -499,7 +499,26 @@ def cmd_video(args):
     else:
         p = Path(src).expanduser()
         if not p.is_file():
-            print(f"no such file: {p}"); return 1
+            # a name, not a path: look where notes live, then the usual folders, newest first
+            key = re.sub(r"\.(md|txt)$", "", src).lower().replace(" ", "-")
+            roots = [Path.home() / "Documents" / "companion-notes", Path.home() / "Documents",
+                     Path.home() / "Downloads", Path.home() / "Desktop", Path.home()]
+            hits = []
+            for root in roots:
+                if root.is_dir():
+                    hits += [f for f in root.rglob("*") if f.suffix.lower() in (".md", ".txt")
+                             and key in f.stem.lower().replace(" ", "-") and "/." not in str(f) and "/AI/" not in str(f)]
+                if hits:
+                    break
+            hits = sorted(set(hits), key=lambda f: f.stat().st_mtime, reverse=True)
+            if not hits:
+                print(f"no file called {src!r} and nothing matching it in Documents, Downloads or Desktop"); return 1
+            if len(hits) > 1:
+                print(f"{len(hits)} matches - using the newest:")
+                for f in hits[:6]:
+                    print(f"  {f}")
+            p = hits[0]
+            print(f"using {p}")
         notes = p.read_text(errors="replace")
         title = title or re.sub(r"^\d{4}-\d{2}-\d{2}-", "", p.stem).replace("-", " ").replace("_", " ")
     if len(notes.strip()) < 40:
