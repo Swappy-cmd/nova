@@ -19,6 +19,7 @@ log = logging.getLogger("companion.audio")
 
 MIC_RATE = 16000        # what whisper and silero-vad want
 OUT_RATE = 24000        # what Kokoro produces
+MIN_QUANTUM = 1024      # see EchoCancel._floor_quantum
 AEC_SRC = "companion_aec_src"
 AEC_SINK = "companion_aec_sink"
 FRAME_MS = 32           # silero-vad works on 512-sample (32 ms) frames at 16 kHz
@@ -58,13 +59,34 @@ class EchoCancel:
             return False
         self.module_id = r.stdout.strip()
         log.info("echo-cancel loaded (module %s)", self.module_id)
+        self._floor_quantum(MIN_QUANTUM)
         return True
+
+    # The echo-cancel chain asks PipeWire for 10 ms; the ALSA driver rounds that
+    # down to a 256-sample cycle (5 ms) and this machine cannot keep it up while
+    # Nova is busy - measured W/Q 1.01 on the mic, tens of thousands of xruns,
+    # audible as crackle in every OTHER app's audio (YouTube, music). A 1024
+    # floor (21 ms) took W/Q to 0.27 and xruns to 0; Nova does not care about
+    # 16 ms of latency. Set while Nova runs, removed at stop.
+    def _floor_quantum(self, samples: Optional[int]) -> None:
+        if not shutil.which("pw-metadata"):
+            return
+        try:
+            if samples:
+                subprocess.run(["pw-metadata", "-n", "settings", "0", "clock.min-quantum", str(samples)],
+                               capture_output=True, timeout=5)
+            else:
+                subprocess.run(["pw-metadata", "-n", "settings", "-d", "0", "clock.min-quantum"],
+                               capture_output=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log.warning("pw-metadata: %s", exc)
 
     def unload(self) -> None:
         if self.module_id:
             _pactl("unload-module", self.module_id)
             log.info("echo-cancel unloaded")
             self.module_id = None
+            self._floor_quantum(None)
 
     @property
     def active(self) -> bool:
