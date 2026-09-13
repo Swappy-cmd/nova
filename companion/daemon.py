@@ -40,6 +40,7 @@ from .speaker import Speaker
 from .state import State
 from .macros import Macros
 from .partner import Partner
+from .discord_bridge import DiscordBridge
 from .router import NONE, SEVERAL, Router, build_snapshot
 from .speech import Speech, pcm16_to_float
 from .videos import Jobs as VideoJobs
@@ -201,6 +202,7 @@ class Daemon:
         self.cstate = State()          # current-state.md (what Ab is working on)
         self.macros = Macros()         # voice shortcuts, run without the model
         self.partner = Partner(self)   # ChatGPT partner loop
+        self.discord = DiscordBridge(self)   # phone access (text + voice channel), see discord_bridge.py
         self.last_confirm = ""         # "yes" | "no" | "timeout" - set by confirm()
         self.last_inference_model = "" # model name reported by Ollama for the most recent chat request
         self.last_route = None         # the router's Decision for the most recent turn
@@ -259,6 +261,7 @@ class Daemon:
             n = len(self.memory.pending_reminders())
             self.speaker.say(f"{self.cfg.name} here." + (f" Version {ver}." if ver and ver != "main" else "") +
                              (f" You have {n} reminder{'s' if n != 1 else ''} pending." if n else ""))
+        self.discord.start()                                     # no-op unless a token is configured
         if self.partner.state.get("status") == "running":      # interrupted by a crash/restart: carry on
             log.info("partner loop was running before restart - resuming")
             self.partner.resume()
@@ -293,6 +296,7 @@ class Daemon:
         except Exception:
             pass
         self.aec.unload()
+        self.discord.stop()
         self.screen.stop()
         if getattr(self, "_inhibit", None):
             self._inhibit.terminate()
@@ -513,8 +517,9 @@ class Daemon:
         self._touch()
         self._ensure_loaded()
         with self._turn_lock:
-            log.info("%s: %s", "typed" if source == "text" else "heard", text) if source == "text" else None
-            return self._turn(text)
+            if source != "voice":
+                log.info("%s: %s", {"text": "typed", "remote": "remote"}.get(source, source), text)
+            return self._turn(text, speak=(source != "remote"))
 
     def _route_tools(self, user_text: str) -> List[dict]:
         """Ask the small router which tool this request needs and hand the
@@ -961,6 +966,7 @@ class Daemon:
         """Something finished in the background: say it, show it, keep it in context."""
         log.info("announce: %s", text)
         notify(self.cfg, self.cfg.name, text, 15000)
+        self.discord.announce(text)
         try:
             self.speaker.say(text)
         except Exception as exc:
@@ -1364,6 +1370,12 @@ class Daemon:
             self.guard.abort.set(); self._interrupt(); return {"ok": True}
         if cmd == "say":
             self.speaker.say(str(req.get("text", ""))); return {"ok": True}
+        if cmd == "discord_status":
+            return {"ok": True, **self.discord.status()}
+        if cmd == "discord_pair":
+            if not self.discord.connected:
+                return {"ok": False, "error": "the Discord bot is not connected (token set? restarted?)"}
+            return {"ok": True, "code": self.discord.new_pair_code()}
         if cmd in ("ask", "hear"):
             self.last_tools = []
             reply = self.on_utterance(str(req.get("text", "")), source="text" if cmd == "ask" else "voice")

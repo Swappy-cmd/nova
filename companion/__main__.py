@@ -448,6 +448,41 @@ def cmd_partner(args):
     print(r.get("result") or r.get("error")); return 0 if r.get("ok") else 1
 
 
+def cmd_discord(args):
+    """ai discord setup | pair | status"""
+    from .config import Config
+    sub = args[0] if args else "status"
+    if sub == "setup":
+        print("Nova on your phone through a private Discord bot.\n"
+              "  1. https://discord.com/developers/applications -> New Application -> name it Nova\n"
+              "  2. Bot tab -> Reset Token -> copy it. Turn ON 'Message Content Intent' (Privileged Gateway Intents).\n"
+              "  3. OAuth2 tab -> URL Generator: scopes 'bot'; permissions: Send Messages, Read Message History,\n"
+              "     Connect, Speak, Use Voice Activity -> open the URL -> add it to a private server of yours.\n")
+        tok = input("Paste the bot token: ").strip()
+        if not tok:
+            print("nothing saved"); return 1
+        cfg = Config.load(); cfg.discord_token = tok; cfg.save()
+        print("saved. Now:  ai stop && ai start   then  ai discord pair")
+        return 0
+    if sub == "pair":
+        r = _send({"cmd": "discord_pair"}, 30)
+        if not r or not r.get("ok"):
+            print((r or {}).get("error") or "Nova is not running (ai start)"); return 1
+        print(f"Open Discord, DM the bot this code within 10 minutes:   {r['code']}\n"
+              "After that only your account can talk to Nova. Join any voice channel in that server and Nova joins you.")
+        return 0
+    if sub == "unpair":
+        cfg = Config.load(); cfg.discord_owner_id = ""; cfg.save(); print("unpaired (restart Nova)"); return 0
+    r = _send({"cmd": "discord_status"}, 10) or {}
+    if not r.get("ok"):
+        cfg = Config.load()
+        print("Nova not running. token: " + ("set" if cfg.discord_token else "not set (ai discord setup)")
+              + f"   paired: {cfg.discord_owner_id or 'no'}"); return 0
+    print(f"enabled: {r['enabled']}   connected: {r['connected']}   bot: {r.get('user')}\n"
+          f"paired owner: {r['owner'] or 'no (ai discord pair)'}   in voice channel: {r['voice']}")
+    return 0
+
+
 def cmd_update(args):
     """ai update begin | test | apply | rollback | list"""
     from . import update
@@ -832,7 +867,7 @@ COMMANDS = {
     "remember": cmd_remember, "recall": cmd_recall, "facts": cmd_facts, "forget": cmd_forget,
     "reminders": cmd_reminders, "remind": cmd_remind, "hotkeys": cmd_hotkeys, "config": cmd_config,
     "state": cmd_state, "flag": _simple("flag"), "estop": cmd_estop, "chat": cmd_chat, "mic": cmd_mic, "settings": cmd_settings,
-    "model": cmd_model, "shortcut": cmd_shortcut, "shortcuts": cmd_shortcut, "partner": cmd_partner, "update": cmd_update, "_supervisor": lambda a: __import__("companion.supervisor", fromlist=["main"]).main(),
+    "model": cmd_model, "shortcut": cmd_shortcut, "shortcuts": cmd_shortcut, "partner": cmd_partner, "update": cmd_update, "discord": cmd_discord, "_supervisor": lambda a: __import__("companion.supervisor", fromlist=["main"]).main(),
     "test": lambda args: __import__("companion.selftest", fromlist=["run"]).run(args),
 }
 
