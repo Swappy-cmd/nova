@@ -160,9 +160,10 @@ LAYOUT_FILE = CONFIG_DIR / "camera-layout.json"
 STEP = 6                # relative `move` commands per stop
 STEP_GAP = 0.4          # seconds between commands
 SETTLE_S = 3.0          # after the last command, before a frame is sharp
+BATCH_PAUSE = 2.5       # between batches of STEP commands (see _steps)
 MAX_STOPS = 12
 SAME = 0.96             # thumbnail similarity that means "did not move"
-KNOWN = 0.8             # similarity that means "this is that stored view"
+KNOWN = 0.7             # similarity that means "this is that stored view" (neighbours score < 0.4)
 THUMB_W, THUMB_H = 32, 18
 
 
@@ -208,11 +209,18 @@ class RoomMemory:
 
     # ---- primitives
     def _steps(self, cam, direction: str, n: int) -> None:
-        for i in range(n):
-            cam.move(direction, 7)
-            if i < n - 1:
-                time.sleep(STEP_GAP)
-        time.sleep(SETTLE_S)
+        """The camera drops commands that arrive while it is still executing a
+        burst: 18 in a row moved it barely one stop. Send them the way the scan
+        does - a batch of STEP, then a pause for the motor to finish."""
+        sent = 0
+        while sent < n:
+            batch = min(STEP, n - sent)
+            for i in range(batch):
+                cam.move(direction, 7)
+                if i < batch - 1:
+                    time.sleep(STEP_GAP)
+            sent += batch
+            time.sleep(BATCH_PAUSE if sent < n else SETTLE_S)
 
     def _thumb(self, name: str) -> list:
         got = self.frame(name)
