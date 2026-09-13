@@ -32,8 +32,16 @@ FILE = Path(os.environ["COMPANION_SHORTCUTS"]) if os.environ.get("COMPANION_SHOR
 DEFAULTS: Dict[str, List[str]] = {
     "hands off keyboard":   ["control off", "say Hands off."],
     "hands off the keyboard": ["control off", "say Hands off."],
+    "hands off":            ["control off", "say Hands off."],       # "Nova, hands off" - the filler strip removes the name
+    "hands off the mouse":  ["control off", "say Hands off."],
+    "hands off my computer": ["control off", "say Hands off."],
+    "stop controlling":     ["control off", "say Hands off."],
     "hands on keyboard":    ["control on", "say Hands on."],
     "hands on the keyboard": ["control on", "say Hands on."],
+    "hands on":             ["control on", "say Hands on."],
+    "you can use the keyboard": ["control on", "say Hands on."],
+    "stop listening":       ["mute", "say Muted. Press the mute key or say nothing - I'll come back when you unmute."],
+    "go to sleep":          ["mute", "say Muted."],
     "open quick settings":  ["press super+s"],          # the top-right panel: wifi, bluetooth, power mode
     "close quick settings": ["press escape"],
     "open notifications":   ["press super+v"],

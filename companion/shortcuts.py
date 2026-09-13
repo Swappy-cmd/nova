@@ -14,7 +14,9 @@ PREFIX = "companion-"
 DEFAULT: Dict[str, Tuple[str, str, str]] = {
     "mute": ("<Super>m", "toggle", "Companion: mute / unmute microphone"),
     "stop": ("<Super>x", "stop-automation", "Companion: stop talking and stop automation"),
-    "estop": ("<Super>Escape", "estop", "Companion: EMERGENCY STOP (supervisor kills the worker, restarts idle)"),
+    # <Super>Escape is Mutter's restore-shortcuts on Wayland and can never be grabbed - GNOME logs
+    # "Failed to grab accelerator" and the key silently does nothing.
+    "estop": ("<Super><Shift>Escape", "estop", "Companion: EMERGENCY STOP (supervisor kills the worker, restarts idle)"),
 }
 
 
