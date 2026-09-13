@@ -144,22 +144,25 @@ def discover(account: str, password: str, region: str = "apiieu.ezvizlife.com") 
 
 
 # ---------------------------------------------------------------- room memory
-# The C6N reports no position, its "coordinate" move is click-to-centre on the
-# current picture (not absolute) and the pan has no end stop - measured 13 Sep.
-# So the map is a RING of views taken STEP relative moves apart, each with a
-# tiny grayscale thumbnail. Where the camera points now is found by matching
-# the live frame against those thumbnails; going somewhere = shortest way
-# round the ring, then verify by thumbnail again.
+# The C6N reports no position and its "coordinate" move is click-to-centre on
+# the current picture (not absolute) - measured 13 Sep. What it does have is a
+# hard END STOP on the right. So the map is a LINE of views, STEP relative
+# moves apart, starting at the right stop, each with a tiny grayscale thumbnail.
+# Where the camera points is found by matching the live frame against those
+# thumbnails; going somewhere = relative steps, verified by thumbnail, and if
+# that fails, re-anchor at the right stop and count from there.
 import json
 from pathlib import Path
 
 from .config import CONFIG_DIR
 
 LAYOUT_FILE = CONFIG_DIR / "camera-layout.json"
-STEP = 4                # relative `move` commands per stop (~40-45 degrees on this unit)
-STEP_GAP = 0.35         # seconds between commands (the cloud call itself takes ~0.2 s)
+STEP = 6                # relative `move` commands per stop
+STEP_GAP = 0.4          # seconds between commands
 SETTLE_S = 3.0          # after the last command, before a frame is sharp
-MAX_STOPS = 14
+MAX_STOPS = 12
+SAME = 0.96             # thumbnail similarity that means "did not move"
+KNOWN = 0.8             # similarity that means "this is that stored view"
 THUMB_W, THUMB_H = 32, 18
 
 
@@ -201,7 +204,7 @@ class RoomMemory:
         self.ezviz = ezviz
         self.look = look
         self.frame = frame
-        self.at: dict = {}            # camera -> ring index we believe we are at (None = unknown)
+        self.at: dict = {}            # camera -> stop index we believe we are at (None = unknown)
 
     # ---- primitives
     def _steps(self, cam, direction: str, n: int) -> None:
@@ -221,70 +224,64 @@ class RoomMemory:
         finally:
             Path(path).unlink(missing_ok=True)
 
-    def _ring(self, name: str) -> list:
+    def _stops(self, name: str) -> list:
         return load_layout().get(name, {}).get("stops") or []
+
+    def _to_right_stop(self, name: str, cam) -> list:
+        """Drive right until the picture stops changing. Returns the thumbnail there."""
+        prev = self._thumb(name)
+        for _ in range(10):
+            self._steps(cam, "right", 5)
+            t = self._thumb(name)
+            if similarity(t, prev) >= SAME:
+                self.at[name] = 0
+                return t
+            prev = t
+        self.at[name] = 0
+        return prev
 
     def locate(self, name: str) -> tuple:
         """(index, similarity) of the stored view that best matches what the camera sees now."""
-        ring = self._ring(name)
-        if not ring:
+        stops = self._stops(name)
+        if not stops:
             return None, 0.0
         t = self._thumb(name)
-        best = max(range(len(ring)), key=lambda i: similarity(t, ring[i]["thumb"]))
-        return best, similarity(t, ring[best]["thumb"])
+        best = max(range(len(stops)), key=lambda i: similarity(t, stops[i]["thumb"]))
+        return best, similarity(t, stops[best]["thumb"])
 
     def goto(self, name: str, cam, idx: int, verify: bool = True) -> float:
-        """Step the shortest way round the ring to `idx`; returns the verification similarity."""
-        ring = self._ring(name); n = len(ring)
+        """Move to stop `idx` (0 = right end). Returns the verification similarity."""
+        stops = self._stops(name)
+        idx = max(0, min(idx, len(stops) - 1))
         cur = self.at.get(name)
         if cur is None:
             cur, sim = self.locate(name)
-            if sim < 0.6:
+            if sim < KNOWN:
                 cur = None
         if cur is None:
-            # lost: sweep until something matches well
-            for _ in range(n):
-                self._steps(cam, "right", STEP)
-                cur, sim = self.locate(name)
-                if sim >= 0.75:
-                    break
-            else:
-                self.at[name] = None
-                return 0.0
-        d = (idx - cur) % n
-        if d:
-            if d <= n - d:
-                self._steps(cam, "right", d * STEP)
-            else:
-                self._steps(cam, "left", (n - d) * STEP)
+            self._to_right_stop(name, cam); cur = 0
+        if idx != cur:
+            self._steps(cam, "left" if idx > cur else "right", abs(idx - cur) * STEP)
         self.at[name] = idx
         if not verify:
             return 1.0
         got, sim = self.locate(name)
-        if got != idx and sim >= 0.6:
-            # we know where we ended up: one correction
-            self.at[name] = got
-            d = (idx - got) % n
-            if d:
-                if d <= n - d:
-                    self._steps(cam, "right", d * STEP)
-                else:
-                    self._steps(cam, "left", (n - d) * STEP)
-            got, sim = self.locate(name)
-            self.at[name] = idx if got == idx else got
-        return sim
+        if got == idx and sim >= KNOWN:
+            return sim
+        # drifted: anchor at the right stop and count again
+        self._to_right_stop(name, cam)
+        if idx:
+            self._steps(cam, "left", idx * STEP)
+        self.at[name] = idx
+        got, sim = self.locate(name)
+        return sim if got == idx else 0.0
 
     # ---- scan
     def scan(self, camera: str = "", baseline: bool = False) -> str:
         name, cam, _ = self.ezviz._camera(camera)
         stops = []
-        first = None
+        t = self._to_right_stop(name, cam)
         for k in range(MAX_STOPS):
-            t = self._thumb(name)
-            if first is not None and k >= 3 and similarity(t, first) > 0.9:
-                break                                      # back where we started: the ring is closed
-            if first is None:
-                first = t
             ans = self.look(name, (
                 "Describe this camera view of a small flat for a room map. Reply with JSON only: "
                 '{"area": "two or three words (e.g. main door, kitchen counter, desk, bed, window)", '
@@ -299,30 +296,33 @@ class RoomMemory:
                     "outside": bool(j.get("outside")), "tidy": j.get("tidy"), "mess": str(j.get("mess") or "")[:120], "thumb": t}
             stops.append(stop)
             log.info("scan %s stop %d: %s %s%s", name, k, stop["area"], stop["objects"], " OUTSIDE" if stop["outside"] else "")
-            self._steps(cam, "right", STEP)
-        # we are now at stop 0 again (or at MAX_STOPS without closing - still usable as a ring)
+            self._steps(cam, "left", STEP)
+            t2 = self._thumb(name)
+            if similarity(t2, t) >= SAME:
+                break                                      # left end stop: the line is complete
+            t = t2
         lay = load_layout(); prev = lay.get(name, {})
-        entry = {"stops": stops, "scanned": time.strftime("%Y-%m-%d %H:%M"), "home": prev.get("home", 0)}
+        entry = {"stops": stops, "scanned": time.strftime("%Y-%m-%d %H:%M"), "home": min(prev.get("home", 0), len(stops) - 1)}
         if baseline or not prev.get("baseline"):
-            entry["baseline"] = {str(s["i"]): {"objects": s["objects"], "mess": s["mess"], "tidy": s["tidy"]} for s in stops}
+            entry["baseline"] = {str(st["i"]): {"objects": st["objects"], "mess": st["mess"], "tidy": st["tidy"]} for st in stops}
             entry["baseline_at"] = entry["scanned"]
         else:
             entry["baseline"], entry["baseline_at"] = prev["baseline"], prev.get("baseline_at")
         lay[name] = entry; save_layout(lay)
-        self.at[name] = 0
+        self.at[name] = len(stops) - 1                     # we are at the left end now
         self.goto(name, cam, entry["home"], verify=False)
         seen = []
         for st in stops:
             if not st["outside"] and st["area"] and st["area"].lower() not in [x.lower() for x in seen]:
                 seen.append(st["area"])
         outside = sum(1 for st in stops if st["outside"])
-        return (f"scanned all the way round: {len(stops)} views, {outside} looking outside (I won't point there). "
+        return (f"scanned from one end to the other: {len(stops)} views, {outside} looking outside (I won't point there). "
                 f"I can see: {', '.join(seen[:12])}." + (" Saved this as the tidy baseline." if entry.get("baseline_at") == entry["scanned"] else ""))
 
     # ---- use the map
     def point_at(self, camera: str, target: str) -> str:
         name, cam, _ = self.ezviz._camera(camera)
-        ring = self._ring(name)
+        ring = self._stops(name)
         if not ring:
             return "I have not scanned the room yet - say 'scan the room' first"
         words = [w for w in re_words(target) if len(w) > 2 and w not in ("the", "camera", "towards", "toward", "area")]
@@ -338,7 +338,7 @@ class RoomMemory:
             known = sorted({st["area"] for st in ring if st.get("area") and not st.get("outside")})
             return f"nothing in my room map matches '{target}'; I know: {', '.join(known)}"
         sim = self.goto(name, cam, best["i"])
-        note = "" if sim >= 0.6 else " (I may be off - say 'scan the room' if the camera was moved by hand)"
+        note = "" if sim >= KNOWN else " (I may be off - say 'scan the room' if the camera was moved by hand)"
         return f"pointing the {name} camera at {best['area']} ({', '.join(best['objects'][:4])}){note}"
 
     def nudge(self, camera: str, direction: str, steps: int = 1) -> str:
@@ -353,19 +353,19 @@ class RoomMemory:
 
     def home(self, camera: str = "") -> str:
         name, cam, _ = self.ezviz._camera(camera)
-        if not self._ring(name):
+        if not self._stops(name):
             return "no room map yet - say 'scan the room' first"
         h = load_layout().get(name, {}).get("home", 0)
         self.goto(name, cam, h)
-        return f"{name} camera back at its home view ({self._ring(name)[h]['area']})"
+        return f"{name} camera back at its home view ({self._stops(name)[h]['area']})"
 
     def set_home(self, camera: str = "") -> str:
         name, cam, _ = self.ezviz._camera(camera)
-        ring = self._ring(name)
+        ring = self._stops(name)
         if not ring:
             return "no room map yet - say 'scan the room' first"
         idx, sim = self.locate(name)
-        if sim < 0.6:
+        if sim < KNOWN:
             return "I can't match the current view to my map; point at something I know first"
         lay = load_layout(); lay[name]["home"] = idx; save_layout(lay); self.at[name] = idx
         return f"home view for the {name} camera is now: {ring[idx]['area']}"
