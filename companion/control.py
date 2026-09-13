@@ -238,12 +238,21 @@ class Devices:
 
     # ------------------------------------------------------------ pointer
     def screen_size(self):
-        return self.desktop.size if self.portal else (0, 0)
+        if not self.portal:
+            return (0, 0)
+        if self.desktop.size == (0, 0):
+            # feed not open yet (lazy): one frame opens it and tells us the size
+            try:
+                self.desktop.frame(Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "companion-probe.png")
+            except Exception as exc:
+                self._portal_failed(exc)
+                return (0, 0)
+        return self.desktop.size
 
     def move_to(self, fx: float, fy: float) -> None:
         """fx, fy in 0..1 of the screen."""
         if self.portal:
-            w, h = self.desktop.size
+            w, h = self.screen_size()
             self.move_px(fx * max(w - 1, 0), fy * max(h - 1, 0))
             return
         from evdev import ecodes as e
@@ -269,7 +278,9 @@ class Devices:
         if not self.portal:
             w, h = 1600, 900
             self.move_to(x / w, y / h); return
-        W, H = self.desktop.size
+        W, H = self.screen_size()
+        if not (W and H):
+            raise ControlError("the screen feed is unavailable")
         x = min(max(0.0, x), max(0.0, W - 1)); y = min(max(0.0, y), max(0.0, H - 1))
         try:
             x0, y0 = self._last_px or (W / 2, H / 2)
@@ -301,7 +312,8 @@ class Devices:
 
     def move_by(self, dx: int, dy: int) -> None:
         if self.portal:
-            x0, y0 = self._last_px or (self.desktop.size[0] / 2, self.desktop.size[1] / 2)
+            W, H = self.screen_size()
+            x0, y0 = self._last_px or (W / 2, H / 2)
             self.move_px(x0 + dx, y0 + dy); return
         from evdev import ecodes as e
         with self._lock:
