@@ -12,6 +12,7 @@ import logging
 import os
 import shutil
 import subprocess
+import time
 import threading
 from typing import Iterator, Optional
 
@@ -39,43 +40,67 @@ def _pactl(*args: str) -> subprocess.CompletedProcess:
 
 
 class EchoCancel:
-    """Owns the lifetime of the echo-cancel module."""
+    """Owns the lifetime of the echo-cancel module. Loaded natively through a
+    pw-cli we keep open: the module lives exactly as long as that process (so it
+    dies with the daemon, nothing lingers), and only the native path honours a
+    top-level node.latency - the pactl compat module resets it to 480."""
 
     def __init__(self) -> None:
         self.module_id: Optional[str] = None
+        self._proc: Optional[subprocess.Popen] = None
 
     def load(self, source_master: Optional[str] = None, noise_suppression: bool = True,
              auto_gain: bool = True) -> bool:
-        if not shutil.which("pactl") or os.environ.get("COMPANION_SELFTEST"):
+        if not shutil.which("pw-cli") or os.environ.get("COMPANION_SELFTEST"):
             return False
-        existing = _pactl("list", "short", "modules").stdout
-        for line in existing.splitlines():
+        # stale ones from a previous run: pactl-loaded (older versions) or an orphaned pw-cli
+        for line in _pactl("list", "short", "modules").stdout.splitlines():
             if "module-echo-cancel" in line and AEC_SRC in line:
-                _pactl("unload-module", line.split()[0])     # stale one from a previous run
-        aec = (f"webrtc.noise_suppression={'true' if noise_suppression else 'false'} "
-               f"webrtc.gain_control={'true' if auto_gain else 'false'} "
-               f"webrtc.high_pass_filter=true webrtc.voice_detection=true")
-        lat = f"node.latency={AEC_BLOCK}/48000"
-        args = ["load-module", "module-echo-cancel", "aec_method=webrtc",
-                f"source_name={AEC_SRC}", f"sink_name={AEC_SINK}", f"aec_args={aec}",
-                f"source_properties=device.description=Nova-internal-mic-(do-not-select) {lat}",
-                f"sink_properties=device.description=Nova-internal-voice-(do-not-select) {lat}"]
-        if source_master:
-            args.append(f"source_master={source_master}")
-        r = _pactl(*args)
-        if r.returncode != 0:
-            log.warning("echo-cancel module failed to load: %s", r.stderr.strip())
+                _pactl("unload-module", line.split()[0])
+        subprocess.run(["pkill", "-f", f"pw-cli.*{AEC_SRC}"], capture_output=True)
+        b = lambda v: "true" if v else "false"
+        capture = f"capture.props = {{ target.object = \"{source_master}\" }} " if source_master else ""
+        spec = (f"{{ node.latency = {AEC_BLOCK}/48000 library.name = aec/libspa-aec-webrtc "
+                f"aec.args = {{ webrtc.noise_suppression = {b(noise_suppression)} webrtc.gain_control = {b(auto_gain)} "
+                f"webrtc.high_pass_filter = true webrtc.voice_detection = true }} {capture}"
+                f"source.props = {{ node.name = {AEC_SRC} node.description = \"Nova-internal-mic-(do-not-select)\" }} "
+                f"sink.props = {{ node.name = {AEC_SINK} node.description = \"Nova-internal-voice-(do-not-select)\" }} }}")
+        try:
+            # -m: stay attached, so the module lives as long as this process
+            self._proc = subprocess.Popen(["pw-cli", "-m", "load-module", "libpipewire-module-echo-cancel", spec],
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        except OSError as exc:
+            log.warning("echo-cancel: cannot start pw-cli: %s", exc)
             return False
-        self.module_id = r.stdout.strip()
-        log.info("echo-cancel loaded (module %s)", self.module_id)
-        return True
-
+        # wait for the source to appear (the module answers asynchronously)
+        for _ in range(40):
+            if AEC_SRC in _pactl("list", "short", "sources").stdout:
+                self.module_id = f"pw-cli:{self._proc.pid}"
+                log.info("echo-cancel loaded (native, %d-sample block, %s)", AEC_BLOCK, self.module_id)
+                return True
+            if self._proc.poll() is not None:
+                break
+            time.sleep(0.1)
+        out = ""
+        try:
+            out = (self._proc.communicate(timeout=2)[0] or "")[-300:]
+        except Exception:
+            pass
+        log.warning("echo-cancel module failed to load: %s", out.strip() or "no source appeared")
+        self.unload()
+        return False
 
     def unload(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                proc.kill()
         if self.module_id:
-            _pactl("unload-module", self.module_id)
             log.info("echo-cancel unloaded")
-            self.module_id = None
+        self.module_id = None
 
     @property
     def active(self) -> bool:
