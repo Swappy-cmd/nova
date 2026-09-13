@@ -416,9 +416,28 @@ class Daemon:
                     in_speech = False
                     vad.reset()
                     if speech_ms >= self.cfg.min_speech_ms:
-                        if self.speaker.speaking.is_set() and not self.aec.active:
-                            buf = []; continue        # we heard ourselves
                         audio = pcm16_to_float(b"".join(buf))
+                        if self.speaker.speaking.is_set() and not self.aec.active:
+                            # No echo canceller (default: the WebRTC one broke Nova's own voice on this
+                            # machine). Most of what we hear while speaking is ourselves - but "stop" and a
+                            # real interruption must still work, so transcribe and filter instead of dropping.
+                            try:
+                                t, nsp, lp = self.speech.stt.transcribe_scored(audio)
+                            except Exception:
+                                t, nsp, lp = "", 1.0, -9.0
+                            w = re.sub(r"[^a-z' ]", "", t.lower()).split()
+                            if not w or self.speaker.is_echo(t):
+                                log.info("ignored my own voice while speaking (%r)", t[:40])
+                            elif _STOP.match(t):
+                                log.info("stop word while speaking (%s)", t[:40]); self._interrupt()
+                            elif self.cfg.barge_in and len(w) >= 3 and nsp < 0.4 and lp > -0.8:
+                                log.info("barge-in: user is talking over me (%s)", t[:60])
+                                self._interrupt()
+                                threading.Thread(target=self._on_audio, args=(audio,), daemon=True).start()
+                            else:
+                                log.info("ignored noise while speaking (%r)", t[:40])
+                            buf = []; pre = []; checked_at = 0; partial = ""
+                            continue
                         threading.Thread(target=self._on_audio, args=(audio,), daemon=True).start()
                     buf = []; pre = []; checked_at = 0; partial = ""
         finally:

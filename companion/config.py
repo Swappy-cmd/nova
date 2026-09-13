@@ -61,7 +61,9 @@ class Config:
     silence_ms: int = 900              # pause that ends a finished-sounding sentence
     max_pause_ms: int = 2000           # pause that ends an unfinished-sounding one
     min_speech_ms: int = 400
-    echo_cancel: bool = True           # load PipeWire echo-cancel so it can hear you while talking
+    echo_cancel: bool = False          # WebRTC echo canceller. OFF: on this laptop it made Nova's own voice break up (13 Sep 2026,
+                                       # verified by A/B: off = clean). Off means half-duplex: Nova ignores the mic while it talks,
+                                       # except 'stop' and clear interruptions. Turn on only to test.
     freeze_seconds: float = 5.0        # after user input, pause automation this long
     max_history_turns: int = 30        # turns kept in the live context
     memory_top_k: int = 8
