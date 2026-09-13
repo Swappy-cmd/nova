@@ -19,7 +19,15 @@ log = logging.getLogger("companion.audio")
 
 MIC_RATE = 16000        # what whisper and silero-vad want
 OUT_RATE = 24000        # what Kokoro produces
-MIN_QUANTUM = 512       # see EchoCancel._floor_quantum
+# The echo canceller asks PipeWire for 10 ms (480 samples) by default; the ALSA
+# driver only runs power-of-two cycles and rounds that DOWN to 256 (5 ms), which
+# this machine cannot keep up with while Nova is busy (mic W/Q 1.01, tens of
+# thousands of xruns = crackle in every other app). Forcing the graph clock
+# instead (512/1024) put the canceller out of step with its own 480 blocks:
+# either its nodes xrun (Nova's voice choppy) or cancellation leaks and Nova
+# hears itself and stops mid-sentence. So the canceller itself is asked for a
+# 1024 block: the whole graph agrees on 1024 and nothing is forced.
+AEC_BLOCK = 1024
 AEC_SRC = "companion_aec_src"
 AEC_SINK = "companion_aec_sink"
 FRAME_MS = 32           # silero-vad works on 512-sample (32 ms) frames at 16 kHz
@@ -47,10 +55,11 @@ class EchoCancel:
         aec = (f"webrtc.noise_suppression={'true' if noise_suppression else 'false'} "
                f"webrtc.gain_control={'true' if auto_gain else 'false'} "
                f"webrtc.high_pass_filter=true webrtc.voice_detection=true")
+        lat = f"node.latency={AEC_BLOCK}/48000"
         args = ["load-module", "module-echo-cancel", "aec_method=webrtc",
                 f"source_name={AEC_SRC}", f"sink_name={AEC_SINK}", f"aec_args={aec}",
-                "source_properties=device.description=Nova-internal-mic-(do-not-select)",
-                "sink_properties=device.description=Nova-internal-voice-(do-not-select)"]
+                f"source_properties=device.description=Nova-internal-mic-(do-not-select) {lat}",
+                f"sink_properties=device.description=Nova-internal-voice-(do-not-select) {lat}"]
         if source_master:
             args.append(f"source_master={source_master}")
         r = _pactl(*args)
@@ -59,36 +68,14 @@ class EchoCancel:
             return False
         self.module_id = r.stdout.strip()
         log.info("echo-cancel loaded (module %s)", self.module_id)
-        self._floor_quantum(MIN_QUANTUM)
         return True
 
-    # The echo-cancel chain asks PipeWire for 10 ms (480); the ALSA driver only
-    # runs power-of-two cycles and rounded that DOWN to 256 (5 ms), which this
-    # machine cannot keep up with while Nova is busy - measured W/Q 1.01 on the
-    # mic and tens of thousands of xruns, audible as crackle in every OTHER
-    # app's audio (YouTube, music). 1024 cured that but starved the 480-block
-    # echo-cancel nodes (~9k xruns = Nova's own voice choppy). 512 measured
-    # clean on both: mic W/Q 0.72, 0 xruns with a tone and Nova speaking at
-    # once. Set while Nova runs, removed at stop.
-    def _floor_quantum(self, samples: Optional[int]) -> None:
-        if not shutil.which("pw-metadata"):
-            return
-        try:
-            if samples:
-                subprocess.run(["pw-metadata", "-n", "settings", "0", "clock.min-quantum", str(samples)],
-                               capture_output=True, timeout=5)
-            else:
-                subprocess.run(["pw-metadata", "-n", "settings", "-d", "0", "clock.min-quantum"],
-                               capture_output=True, timeout=5)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            log.warning("pw-metadata: %s", exc)
 
     def unload(self) -> None:
         if self.module_id:
             _pactl("unload-module", self.module_id)
             log.info("echo-cancel unloaded")
             self.module_id = None
-            self._floor_quantum(None)
 
     @property
     def active(self) -> bool:

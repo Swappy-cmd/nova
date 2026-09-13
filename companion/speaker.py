@@ -51,6 +51,7 @@ class Speaker:
         self._stop = threading.Event()
         self._pending = ""
         self.speaking = threading.Event()
+        self.recent = ""                      # last ~600 chars sent to the speaker; barge-in compares against it
 
     # ------------------------------------------------------------ input
     def feed(self, text_delta: str) -> None:
@@ -93,6 +94,22 @@ class Speaker:
             if self._thread is None or not self._thread.is_alive():
                 self._start_locked()
             self._q.put(s)
+            self.recent = (self.recent + " " + s)[-600:]
+
+    def is_echo(self, heard: str) -> bool:
+        """Does `heard` look like our own recent speech coming back through the
+        mic? True when most of its words appear, in order, in what we said."""
+        h = re.sub(r"[^a-z0-9' ]", " ", heard.lower()).split()
+        r = re.sub(r"[^a-z0-9' ]", " ", self.recent.lower()).split()
+        if len(h) < 2 or not r:
+            return False
+        pos, matched = 0, 0
+        for w in h:
+            try:
+                pos = r.index(w, pos) + 1; matched += 1
+            except ValueError:
+                continue
+        return matched / len(h) >= 0.6
 
     # ------------------------------------------------------------ control
     def stop(self) -> bool:
