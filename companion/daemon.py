@@ -213,7 +213,7 @@ class Daemon:
         self.partner = Partner(self)   # ChatGPT partner loop
         self.discord = DiscordBridge(self)   # phone access (text + voice channel), see discord_bridge.py
         self.ezviz = Ezviz(self.cfg)         # camera controls through EZVIZ's cloud API, see cameras.py
-        self.room = RoomMemory(self.ezviz, self._camera_look)   # scan / point at / tidy check
+        self.room = RoomMemory(self.ezviz, self._camera_look, self._camera_frame)   # scan / point at / tidy check
         self.last_confirm = ""         # "yes" | "no" | "timeout" - set by confirm()
         self.last_inference_model = "" # model name reported by Ollama for the most recent chat request
         self.last_route = None         # the router's Decision for the most recent turn
