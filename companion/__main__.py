@@ -483,6 +483,52 @@ def cmd_discord(args):
     return 0
 
 
+def cmd_video(args):
+    """ai video NOTES.md | - (paste, Ctrl-D to finish) | --clipboard   [--title "..."]"""
+    import time as _t
+    title = ""
+    if "--title" in args:
+        i = args.index("--title"); title = args[i + 1] if i + 1 < len(args) else ""; args = args[:i] + args[i + 2:]
+    src = args[0] if args else "-"
+    if src == "--clipboard":
+        r = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True)
+        notes = r.stdout
+    elif src == "-":
+        print("Paste your notes, then press Ctrl-D on an empty line:")
+        notes = sys.stdin.read()
+    else:
+        p = Path(src).expanduser()
+        if not p.is_file():
+            print(f"no such file: {p}"); return 1
+        notes = p.read_text(errors="replace"); title = title or p.stem.replace("-", " ").replace("_", " ")
+    if len(notes.strip()) < 40:
+        print("the notes are too short to animate (give at least a paragraph)"); return 1
+    print(f"{len(notes)} characters" + (f", title: {title}" if title else ""))
+    r = _send({"cmd": "video", "notes": notes, "title": title}, 30)
+    if r is not None:
+        # Nova is running: it parks its models, renders, and speaks when done; we follow along here
+        if not r.get("ok"):
+            print(r.get("error", r)); return 1
+        print(r["result"]); last = ""
+        while True:
+            _t.sleep(4)
+            st = _send({"cmd": "video_status"}, 10) or {}
+            if st.get("stage") and st["stage"] != last:
+                last = st["stage"]; print(f"  [{st.get('seconds', 0):4d} s] {last}")
+            if not st.get("busy"):
+                out = st.get("last") or ""
+                print(out if out.startswith("/") else f"failed: {out}"); return 0 if out.startswith("/") else 1
+    # Nova is not running: drive the pipeline directly
+    from . import videos
+    cfg = Config.load(); t0 = _t.time()
+    try:
+        out = videos.make(notes, title, cfg.video_model, cfg.voice,
+                          progress=lambda s: print(f"  [{int(_t.time() - t0):4d} s] {s}"))
+    except Exception as exc:
+        print(f"failed: {exc}"); return 1
+    print(out); return 0
+
+
 def cmd_camera(args):
     """ai camera list | add NAME URL | remove NAME | test NAME [question]"""
     cfg = Config.load()
@@ -893,7 +939,7 @@ COMMANDS = {
     "remember": cmd_remember, "recall": cmd_recall, "facts": cmd_facts, "forget": cmd_forget,
     "reminders": cmd_reminders, "remind": cmd_remind, "hotkeys": cmd_hotkeys, "config": cmd_config,
     "state": cmd_state, "flag": _simple("flag"), "estop": cmd_estop, "chat": cmd_chat, "mic": cmd_mic, "settings": cmd_settings,
-    "model": cmd_model, "shortcut": cmd_shortcut, "shortcuts": cmd_shortcut, "partner": cmd_partner, "update": cmd_update, "discord": cmd_discord, "camera": cmd_camera, "cameras": cmd_camera, "_supervisor": lambda a: __import__("companion.supervisor", fromlist=["main"]).main(),
+    "model": cmd_model, "shortcut": cmd_shortcut, "shortcuts": cmd_shortcut, "partner": cmd_partner, "update": cmd_update, "discord": cmd_discord, "camera": cmd_camera, "cameras": cmd_camera, "video": cmd_video, "_supervisor": lambda a: __import__("companion.supervisor", fromlist=["main"]).main(),
     "test": lambda args: __import__("companion.selftest", fromlist=["run"]).run(args),
 }
 

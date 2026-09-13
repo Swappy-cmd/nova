@@ -177,31 +177,58 @@ def make(notes: str, title: str, model: str, voice: str, quality: str = "m",
 
 
 class Jobs:
-    """At most one video at a time; announces completion through a callback."""
+    """At most one video at a time; announces completion through a callback.
+    `before`/`after` bracket the job: the daemon uses them to park its own
+    models (the 27B scene writer does not fit next to them) and bring them back."""
 
-    def __init__(self, announce: Callable[[str], None]) -> None:
+    def __init__(self, announce: Callable[[str], None], before: Optional[Callable[[], None]] = None,
+                 after: Optional[Callable[[], None]] = None) -> None:
         self.announce = announce
+        self.before, self.after = before, after
         self._thread: Optional[threading.Thread] = None
         self.last: Optional[str] = None
+        self.stage: str = ""
+        self.title: str = ""
+        self.started: float = 0.0
 
     @property
     def busy(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    def status(self) -> dict:
+        return {"busy": self.busy, "stage": self.stage, "title": self.title,
+                "seconds": int(time.time() - self.started) if self.busy else 0, "last": self.last}
+
     def start(self, notes: str, title: str, model: str, voice: str) -> str:
         if self.busy:
-            return "a video is already being made; wait for it to finish"
+            return f"a video is already being made ({self.stage}, {int(time.time() - self.started)} s in); wait for it to finish"
+        self.title, self.started, self.stage, self.last = title, time.time(), "starting", None
+
+        def progress(s: str) -> None:
+            self.stage = s
+            log.info("video: %s", s)
+
         def run():
             t0 = time.time()
             try:
-                out = make(notes, title, model, voice, progress=lambda s: log.info("video: %s", s))
+                if self.before:
+                    self.before()
+                out = make(notes, title, model, voice, progress=progress)
                 self.last = str(out)
+                self.stage = "done"
                 self.announce(f"Your video{(' about ' + title) if title else ''} is ready. "
                               f"It took {int(time.time() - t0)} seconds and is in your Videos folder under study.")
             except Exception as exc:
                 log.exception("video failed")
                 self.last = f"failed: {exc}"
+                self.stage = "failed"
                 self.announce(f"Sorry, the video{(' about ' + title) if title else ''} failed: {str(exc)[:120]}")
+            finally:
+                if self.after:
+                    try:
+                        self.after()
+                    except Exception as exc:
+                        log.warning("after video: %s", exc)
         self._thread = threading.Thread(target=run, name="video", daemon=True)
         self._thread.start()
         return ("started; this takes a few minutes (scene, render, narration). "

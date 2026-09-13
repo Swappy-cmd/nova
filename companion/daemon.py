@@ -200,7 +200,8 @@ class Daemon:
         self.speech = Speech(self.cfg.whisper_model, self.cfg.language, self.cfg.voice, self.cfg.vad_threshold)
         self.speaker = Speaker(self.speech.tts, lambda: self.cfg.voice, lambda: self.cfg.speed,
                                lambda: self.aec.active)
-        self.videos = VideoJobs(self._announce)
+        self.videos = VideoJobs(self._announce, before=self._park_models, after=self._unpark_models)
+        self.parked = False           # LLMs unloaded for a heavy job (study video); canned replies until it ends
         self.cstate = State()          # current-state.md (what Ab is working on)
         self.macros = Macros()         # voice shortcuts, run without the model
         self.partner = Partner(self)   # ChatGPT partner loop
@@ -517,6 +518,11 @@ class Daemon:
         if self.speaker.speaking.is_set():
             self._interrupt()
         self._touch()
+        if self.parked and self.videos.busy:
+            reply = self._busy_reply()
+            if source != "remote":
+                self.speaker.say(reply)
+            return reply
         self._ensure_loaded()
         with self._turn_lock:
             if source != "voice":
@@ -964,6 +970,35 @@ class Daemon:
         return f"flagged in {FLAGGED}"
 
     # ------------------------------------------------------------ tool context helpers
+    # ------------------------------------------------------------ heavy jobs
+    # A study video needs the 27B scene writer (17 GB) plus Local AI's own
+    # Kokoro; next to Nova's chat + vision + router models that does not fit in
+    # 32 GB and Ollama thrashes both ways. So: drop our LLMs first, answer with
+    # a canned line meanwhile (speech models stay - they are small), warm the
+    # chat model back up when the job ends. Nothing for the user to do.
+    def _park_models(self) -> None:
+        with self._turn_lock:                 # let the answer that started the job finish first
+            self.parked = True
+        log.info("heavy job: parking chat/vision/router models")
+        try:
+            self.router.unload()
+        except Exception as exc:
+            log.warning("park router: %s", exc)
+        for m in {self.cfg.model, self.cfg.vision_model, self.cfg.embed_model} - {""}:
+            self.llm.unload(m)
+
+    def _unpark_models(self) -> None:
+        self.parked = False
+        log.info("heavy job done: warming %s", self.cfg.model)
+        threading.Thread(target=self.llm.warm, name="warm", daemon=True).start()
+
+    def _busy_reply(self) -> str:
+        st = self.videos.status()
+        mins = st["seconds"] // 60
+        when = f"{mins} minute{'s' if mins != 1 else ''} in" if mins else "just started"
+        return (f"I'm still making your video - {st['stage']}, {when}. I've parked my thinking to fit it in; "
+                "I'll tell you the moment it's done.")
+
     def _announce(self, text: str) -> None:
         """Something finished in the background: say it, show it, keep it in context."""
         log.info("announce: %s", text)
@@ -1407,6 +1442,13 @@ class Daemon:
             self.guard.abort.set(); self._interrupt(); return {"ok": True}
         if cmd == "say":
             self.speaker.say(str(req.get("text", ""))); return {"ok": True}
+        if cmd == "video":
+            notes, title = str(req.get("notes", "")), str(req.get("title", ""))
+            if len(notes.strip()) < 40:
+                return {"ok": False, "error": "the notes are too short to animate"}
+            return {"ok": True, "result": self.videos.start(notes, title, self.cfg.video_model, self.cfg.voice)}
+        if cmd == "video_status":
+            return {"ok": True, **self.videos.status(), "parked": self.parked}
         if cmd == "discord_status":
             return {"ok": True, **self.discord.status()}
         if cmd == "discord_pair":
