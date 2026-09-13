@@ -89,6 +89,8 @@ _INTENT_TOOLS = [
      {"open_app"}),
     (re.compile(r"\b(look at|check|read|see)\b.{0,20}\bscreen\b|\bwhat('s| is) on (my|the) screen\b", re.I),
      {"look_at_screen"}),
+    (re.compile(r"\b(camera|cctv|webcam)\b|\b(what|who|anyone|anybody|is (anyone|anybody|someone))\b.{0,25}\b(in the|at the) (flat|room|house|home|kitchen|hall|door|bedroom)\b", re.I),
+     {"look_at_camera"}),
     (re.compile(r"\b(hover|mouse over|move (the )?(mouse|cursor|pointer))\b", re.I), {"move_mouse"}),
     (re.compile(r"\b(click|tap|double[- ]click|right[- ]click|press)\b.{0,30}\b(button|icon|link|avatar|tab|menu|on|the)\b", re.I),
      {"click_at", "press_keys"}),
@@ -1058,6 +1060,41 @@ class Daemon:
             px, py = self._grid_to_px((x1 + x2) / 2, (y1 + y2) / 2, w, h, W, H)
             return f"at ({int(px)}, {int(py)})"
         return self._BBOX.sub(bbox, self._NUM_PAIR.sub(pair, desc))
+
+    def look_at_camera(self, question: str, camera: str = "") -> str:
+        """One frame from an RTSP camera (ffmpeg, ~3 s) -> the vision model."""
+        cams = self.cfg.cameras or {}
+        if not cams:
+            return "no cameras are set up (ai camera add NAME rtsp://...)"
+        name = camera.strip().lower()
+        if name not in cams:
+            hit = next((k for k in cams if name and (name in k.lower() or k.lower() in name)), None)
+            if hit is None and len(cams) == 1:
+                hit = next(iter(cams))
+            if hit is None:
+                return f"unknown camera '{camera}'; I have: {', '.join(cams)}"
+            name = hit
+        path = RUNTIME_DIR / f"cam-{re.sub(r'[^a-z0-9]+', '-', name)}.jpg"
+        try:
+            r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-rtsp_transport", "tcp", "-i", cams[name],
+                                "-frames:v", "1", "-q:v", "3", str(path)], capture_output=True, text=True, timeout=25)
+        except subprocess.TimeoutExpired:
+            return f"the {name} camera did not answer in time"
+        if r.returncode != 0 or not path.exists():
+            err = (r.stderr or "").strip().splitlines()
+            return f"could not reach the {name} camera" + (f": {err[-1][:120]}" if err else "")
+        try:
+            b64, w, h = as_base64_png(path)
+            prompt = (f"This is a live frame from the '{name}' camera in the user's home. {question}\n"
+                      "Answer concretely and briefly; say 'nobody' or 'nothing' plainly when that is the case.")
+            desc = self._vision(prompt, b64, num_predict=300)
+        except LlmError as exc:
+            return f"vision model failed: {exc}"
+        except (OSError, subprocess.CalledProcessError) as exc:
+            return f"could not read the camera frame: {exc}"
+        finally:
+            path.unlink(missing_ok=True)
+        return desc or "(the vision model returned nothing)"
 
     def _parse_point(self, text: str):
         """(x, y, found) from a JSON-ish answer. found=False when the model says so."""

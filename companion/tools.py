@@ -200,6 +200,16 @@ def _look(ctx, question: str):
     return ctx.look_at_screen(question)
 
 
+@tool("look_at_camera", "Look through one of the home cameras (a live frame) and answer a question about it: "
+      "is anyone there, what is on the desk, is the light on, did I leave the door open. camera: its name "
+      "(omit if there is only one).",
+      {"question": {"type": "string"}, "camera": {"type": "string"}}, ["question"])
+def _camera(ctx, question: str, camera: str = ""):
+    if SELFTEST:
+        return f"(self-test) would look at camera {camera or '(default)'}: {question}"
+    return ctx.look_at_camera(question, camera or "")
+
+
 _TARGET = {"type": "string", "description": "What to aim at, in words, as a person would say it: 'the Me avatar "
            "at the top right', 'the blue Post button', 'the search box'. Preferred over x, y."}
 

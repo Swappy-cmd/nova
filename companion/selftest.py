@@ -80,6 +80,7 @@ def _cases() -> List[Case]:
         Case("What day is it today?", [], set(), today.strftime("(?i)%A")),
         Case("Search the web for the RVCE academic calendar.", [{"web_search"}]),
         Case("What's on my screen right now?", [{"look_at_screen"}]),
+        Case("Is anyone in the flat right now? Check the camera.", [{"look_at_camera"}], {"look_at_screen"}),
         Case("Save a note called groceries with milk, eggs and rice.", [{"save_note"}], set(), r"(?i)saved|note"),
         Case("Open Firefox.", [{"open_app"}], {"run_command"}),
         Case("Open WhatsApp.", [{"open_app"}], {"run_command"}, r"(?i)zapzap|whatsapp"),
