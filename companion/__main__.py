@@ -551,7 +551,9 @@ def cmd_video(args):
 
 
 def cmd_camera(args):
-    """ai camera list | add NAME URL | remove NAME | test NAME [question]"""
+    """ai camera list | add NAME URL | remove NAME | test NAME [question] | login | name OLD NEW |
+       move [NAME] left|right|up|down [steps] | night-vision NAME on|off | sleep|privacy|audio|auto-track|motion-alerts NAME on|off |
+       siren NAME [stop] | events NAME | status NAME"""
     cfg = Config.load()
     sub = args[0] if args else "list"
     cams = dict(cfg.cameras or {})
@@ -562,6 +564,52 @@ def cmd_camera(args):
         if cams.pop(args[1].lower(), None) is None:
             print("no such camera"); return 1
         cfg.cameras = cams; cfg.save(); print("removed (restart Nova)"); return 0
+    if sub == "login":
+        from . import cameras
+        import getpass
+        print("EZVIZ account (the app login) - for pan/tilt, night vision, siren, motion events. Stored in "
+              f"{CONFIG_FILE} only.")
+        acct = input("EZVIZ email or phone: ").strip()
+        pw = getpass.getpass("EZVIZ password: ")
+        if not (acct and pw):
+            print("nothing saved"); return 1
+        try:
+            api, found = cameras.discover(acct, pw, cfg.ezviz_region or "apiieu.ezvizlife.com")
+        except Exception as exc:
+            print(f"login failed: {exc}"); return 1
+        cfg.ezviz_account, cfg.ezviz_password, cfg.ezviz_region = acct, pw, api
+        serials = dict(cfg.camera_serials or {})
+        for serial, (name, model, online) in found.items():
+            key = (name or serial).strip().lower().replace(" ", "-")
+            serials.setdefault(key, serial)
+            print(f"  {key:14s} {model:10s} {serial}  {'online' if online else 'offline'}")
+        cfg.camera_serials = serials; cfg.save()
+        print("saved. Names above are what you say ('move the room camera left'). Rename: ai camera name OLD NEW. "
+              "Restart Nova:  ai stop && ai start")
+        return 0
+    if sub == "name" and len(args) >= 3:
+        old_, new_ = args[1].lower(), args[2].lower()
+        cams, serials = dict(cfg.cameras or {}), dict(cfg.camera_serials or {})
+        moved = False
+        if old_ in cams: cams[new_] = cams.pop(old_); moved = True
+        if old_ in serials: serials[new_] = serials.pop(old_); moved = True
+        if not moved:
+            print("no such camera"); return 1
+        cfg.cameras, cfg.camera_serials = cams, serials; cfg.save(); print(f"renamed {old_} -> {new_} (restart Nova)"); return 0
+    if sub in ("move", "night-vision", "night_vision", "sleep", "privacy", "audio", "auto-track", "auto_track",
+               "motion-alerts", "motion_alerts", "siren", "events", "status") and len(args) >= 1:
+        from .cameras import Ezviz
+        action = sub.replace("-", "_")
+        cam = args[1] if len(args) >= 2 and action != "move" else ""
+        value = args[2] if len(args) >= 3 else ""
+        if action == "move":            # ai camera move [NAME] left|right|up|down [steps]
+            rest = args[1:]
+            if rest and rest[0].lower() in ("left", "right", "up", "down"):
+                cam, value, steps = "", rest[0], int(rest[1]) if len(rest) > 1 else 1
+            else:
+                cam, value, steps = (rest[0] if rest else ""), (rest[1] if len(rest) > 1 else ""), int(rest[2]) if len(rest) > 2 else 1
+            print(Ezviz(cfg).control("move", cam, value, steps)); return 0
+        print(Ezviz(cfg).control(action, cam, value)); return 0
     if sub == "test" and len(args) >= 2:
         q = " ".join(args[2:]) or "Describe what you see. Is anyone there?"
         r = _send({"cmd": "ask", "text": f"Look at the {args[1]} camera and answer: {q}"}, 300)

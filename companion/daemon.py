@@ -41,6 +41,7 @@ from .state import State
 from .macros import Macros
 from .partner import Partner
 from .discord_bridge import DiscordBridge
+from .cameras import Ezviz
 from .router import NONE, SEVERAL, Router, build_snapshot
 from .speech import Speech, pcm16_to_float
 from .videos import Jobs as VideoJobs
@@ -89,6 +90,9 @@ _INTENT_TOOLS = [
      {"open_app"}),
     (re.compile(r"\b(look at|check|read|see)\b.{0,20}\bscreen\b|\bwhat('s| is) on (my|the) screen\b", re.I),
      {"look_at_screen"}),
+    (re.compile(r"\b(move|turn|pan|tilt|rotate|point|swing)\b.{0,25}\bcamera\b|\bcamera\b.{0,20}\b(left|right|up|down)\b|"
+                r"\b(night vision|ir led|infrared|siren|privacy mode|sleep mode|auto[- ]?track|motion (alerts?|events?|detection))\b", re.I),
+     {"camera_control"}),
     (re.compile(r"\b(camera|cctv|webcam)\b|\b(what|who|anyone|anybody|is (anyone|anybody|someone))\b.{0,25}\b(in the|at the) (flat|room|house|home|kitchen|hall|door|bedroom)\b", re.I),
      {"look_at_camera"}),
     (re.compile(r"\b(hover|mouse over|move (the )?(mouse|cursor|pointer))\b", re.I), {"move_mouse"}),
@@ -206,6 +210,7 @@ class Daemon:
         self.macros = Macros()         # voice shortcuts, run without the model
         self.partner = Partner(self)   # ChatGPT partner loop
         self.discord = DiscordBridge(self)   # phone access (text + voice channel), see discord_bridge.py
+        self.ezviz = Ezviz(self.cfg)         # camera controls through EZVIZ's cloud API, see cameras.py
         self.last_confirm = ""         # "yes" | "no" | "timeout" - set by confirm()
         self.last_inference_model = "" # model name reported by Ollama for the most recent chat request
         self.last_route = None         # the router's Decision for the most recent turn
