@@ -41,7 +41,7 @@ from .state import State
 from .macros import Macros
 from .partner import Partner
 from .discord_bridge import DiscordBridge
-from .cameras import Ezviz
+from .cameras import Ezviz, RoomMemory
 from .router import NONE, SEVERAL, Router, build_snapshot
 from .speech import Speech, pcm16_to_float
 from .videos import Jobs as VideoJobs
@@ -90,6 +90,8 @@ _INTENT_TOOLS = [
      {"open_app"}),
     (re.compile(r"\b(look at|check|read|see)\b.{0,20}\bscreen\b|\bwhat('s| is) on (my|the) screen\b", re.I),
      {"look_at_screen"}),
+    (re.compile(r"\b(scan|map|survey)\b.{0,20}\b(room|flat|apartment)\b|\b(room|flat|place)\b.{0,15}\b(messy|tidy|clean|mess)\b|"
+                r"\b(is it|is the room|how) (messy|tidy|clean)\b", re.I), {"camera_control"}),
     (re.compile(r"\b(move|turn|pan|tilt|rotate|point|swing)\b.{0,25}\bcamera\b|\bcamera\b.{0,20}\b(left|right|up|down)\b|"
                 r"\b(night vision|ir led|infrared|siren|privacy mode|sleep mode|auto[- ]?track|motion (alerts?|events?|detection))\b", re.I),
      {"camera_control"}),
@@ -211,6 +213,7 @@ class Daemon:
         self.partner = Partner(self)   # ChatGPT partner loop
         self.discord = DiscordBridge(self)   # phone access (text + voice channel), see discord_bridge.py
         self.ezviz = Ezviz(self.cfg)         # camera controls through EZVIZ's cloud API, see cameras.py
+        self.room = RoomMemory(self.ezviz, self._camera_look)   # scan / point at / tidy check
         self.last_confirm = ""         # "yes" | "no" | "timeout" - set by confirm()
         self.last_inference_model = "" # model name reported by Ollama for the most recent chat request
         self.last_route = None         # the router's Decision for the most recent turn
@@ -1123,15 +1126,15 @@ class Daemon:
             return f"at ({int(px)}, {int(py)})"
         return self._BBOX.sub(bbox, self._NUM_PAIR.sub(pair, desc))
 
-    def look_at_camera(self, question: str, camera: str = "") -> str:
-        """One frame from an RTSP camera (ffmpeg, ~3 s) -> the vision model."""
+    def _camera_frame(self, camera: str = ""):
+        """(name, path) of a fresh JPEG from an RTSP camera, or an error string."""
         cams = self.cfg.cameras or {}
         if not cams:
             return "no cameras are set up (ai camera add NAME rtsp://...)"
-        name = camera.strip().lower()
+        name = (camera or "").strip().lower()
         if name not in cams:
             hit = next((k for k in cams if name and (name in k.lower() or k.lower() in name)), None)
-            if hit is None and len(cams) == 1:
+            if hit is None and len(set(cams.values())) == 1:
                 hit = next(iter(cams))
             if hit is None:
                 return f"unknown camera '{camera}'; I have: {', '.join(cams)}"
@@ -1145,6 +1148,26 @@ class Daemon:
         if r.returncode != 0 or not path.exists():
             err = (r.stderr or "").strip().splitlines()
             return f"could not reach the {name} camera" + (f": {err[-1][:120]}" if err else "")
+        return name, path
+
+    def _camera_look(self, camera: str, prompt: str, json_out: bool = False) -> str:
+        """Frame -> vision model, raw answer (used by RoomMemory)."""
+        got = self._camera_frame(camera)
+        if isinstance(got, str):
+            raise RuntimeError(got)
+        name, path = got
+        try:
+            b64, w, h = as_base64_png(path)
+            return self._vision(prompt, b64, num_predict=300, json_out=json_out)
+        finally:
+            path.unlink(missing_ok=True)
+
+    def look_at_camera(self, question: str, camera: str = "") -> str:
+        """One frame from an RTSP camera (ffmpeg, ~3 s) -> the vision model."""
+        got = self._camera_frame(camera)
+        if isinstance(got, str):
+            return got
+        name, path = got
         try:
             b64, w, h = as_base64_png(path)
             prompt = (f"This is a live frame from the '{name}' camera in the user's home. {question}\n"

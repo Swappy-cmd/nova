@@ -596,6 +596,17 @@ def cmd_camera(args):
         if not moved:
             print("no such camera"); return 1
         cfg.cameras, cfg.camera_serials = cams, serials; cfg.save(); print(f"renamed {old_} -> {new_} (restart Nova)"); return 0
+    if sub in ("scan", "point", "point-at", "tidy", "tidy-check", "home", "set-home"):
+        # these need the vision model: go through the running daemon
+        arg = " ".join(args[1:])
+        text = {"scan": f"Scan the room with the camera{' and save it as the tidy baseline' if 'baseline' in arg else ''}.",
+                "point": f"Point the camera at {arg}.", "point-at": f"Point the camera at {arg}.",
+                "tidy": "Check the camera: is the room tidy or messy, what is out of place?", "tidy-check": "Check the camera: is the room tidy or messy, what is out of place?",
+                "home": "Move the camera to its home position.", "set-home": "Set the camera's current position as home."}[sub]
+        r = _send({"cmd": "ask", "text": text}, 600)
+        if not r:
+            print("Nova is not running (ai start)"); return 1
+        print(r.get("reply", r)); return 0
     if sub in ("move", "night-vision", "night_vision", "sleep", "privacy", "audio", "auto-track", "auto_track",
                "motion-alerts", "motion_alerts", "siren", "events", "status") and len(args) >= 1:
         from .cameras import Ezviz
