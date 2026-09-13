@@ -500,7 +500,8 @@ def cmd_video(args):
         p = Path(src).expanduser()
         if not p.is_file():
             print(f"no such file: {p}"); return 1
-        notes = p.read_text(errors="replace"); title = title or p.stem.replace("-", " ").replace("_", " ")
+        notes = p.read_text(errors="replace")
+        title = title or re.sub(r"^\d{4}-\d{2}-\d{2}-", "", p.stem).replace("-", " ").replace("_", " ")
     if len(notes.strip()) < 40:
         print("the notes are too short to animate (give at least a paragraph)"); return 1
     print(f"{len(notes)} characters" + (f", title: {title}" if title else ""))
