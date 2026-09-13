@@ -146,8 +146,8 @@ def discover(account: str, password: str, region: str = "apiieu.ezvizlife.com") 
 # ---------------------------------------------------------------- room memory
 # The C6N reports no position and its "coordinate" move is click-to-centre on
 # the current picture (not absolute) - measured 13 Sep. What it does have is a
-# hard END STOP on the right. So the map is a LINE of views, STEP relative
-# moves apart, starting at the right stop, each with a tiny grayscale thumbnail.
+# hard END STOP on the right. So the map is a LINE of views, one timed hold
+# apart, starting at the right stop, each with a tiny grayscale thumbnail.
 # Where the camera points is found by matching the live frame against those
 # thumbnails; going somewhere = relative steps, verified by thumbnail, and if
 # that fails, re-anchor at the right stop and count from there.
@@ -157,10 +157,15 @@ from pathlib import Path
 from .config import CONFIG_DIR
 
 LAYOUT_FILE = CONFIG_DIR / "camera-layout.json"
-STEP = 6                # relative `move` commands per stop
-STEP_GAP = 0.4          # seconds between commands
-SETTLE_S = 3.0          # after the last command, before a frame is sharp
-BATCH_PAUSE = 2.5       # between batches of STEP commands (see _steps)
+# pyezviz's move() is START immediately followed by STOP, so the distance was
+# the cloud round-trip time - 0.2 s or 1.5 s depending on the API's mood. Nova
+# times the hold itself. Still jittery (each of START/STOP has its own
+# latency), so every goto finishes closed-loop: short nudges while the
+# thumbnail match to the target improves.
+HOLD = 1.0              # seconds of motion per stop during the scan
+NUDGE = 0.3             # seconds of motion per closed-loop correction
+SPEED = 3
+SETTLE_S = 3.0          # after a move, before a frame is sharp
 MAX_STOPS = 12
 SAME = 0.96             # thumbnail similarity that means "did not move"
 KNOWN = 0.7             # similarity that means "this is that stored view" (neighbours score < 0.4)
@@ -208,19 +213,16 @@ class RoomMemory:
         self.at: dict = {}            # camera -> stop index we believe we are at (None = unknown)
 
     # ---- primitives
+    def _hold(self, cam, direction: str, seconds: float) -> None:
+        cl, serial = cam._client, cam._serial
+        cl.ptz_control(direction.upper(), serial, "START", SPEED)
+        time.sleep(seconds)
+        cl.ptz_control(direction.upper(), serial, "STOP", SPEED)
+        time.sleep(SETTLE_S)
+
     def _steps(self, cam, direction: str, n: int) -> None:
-        """The camera drops commands that arrive while it is still executing a
-        burst: 18 in a row moved it barely one stop. Send them the way the scan
-        does - a batch of STEP, then a pause for the motor to finish."""
-        sent = 0
-        while sent < n:
-            batch = min(STEP, n - sent)
-            for i in range(batch):
-                cam.move(direction, 7)
-                if i < batch - 1:
-                    time.sleep(STEP_GAP)
-            sent += batch
-            time.sleep(BATCH_PAUSE if sent < n else SETTLE_S)
+        for _ in range(n):
+            self._hold(cam, direction, HOLD)
 
     def _thumb(self, name: str) -> list:
         got = self.frame(name)
@@ -238,8 +240,8 @@ class RoomMemory:
     def _to_right_stop(self, name: str, cam) -> list:
         """Drive right until the picture stops changing. Returns the thumbnail there."""
         prev = self._thumb(name)
-        for _ in range(10):
-            self._steps(cam, "right", 5)
+        for _ in range(8):
+            self._hold(cam, "right", 3.0)
             t = self._thumb(name)
             if similarity(t, prev) >= SAME:
                 self.at[name] = 0
@@ -258,31 +260,42 @@ class RoomMemory:
         return best, similarity(t, stops[best]["thumb"])
 
     def goto(self, name: str, cam, idx: int, verify: bool = True) -> float:
-        """Move to stop `idx` (0 = right end). Returns the verification similarity."""
+        """Move to stop `idx` (0 = right end): count from where we are (or from
+        the right stop if lost), then nudge until the view matches best.
+        Returns the final similarity to the target view."""
         stops = self._stops(name)
         idx = max(0, min(idx, len(stops) - 1))
+        target = stops[idx]["thumb"]
         cur = self.at.get(name)
         if cur is None:
             cur, sim = self.locate(name)
             if sim < KNOWN:
-                cur = None
-        if cur is None:
-            self._to_right_stop(name, cam); cur = 0
+                self._to_right_stop(name, cam); cur = 0
         if idx != cur:
-            self._steps(cam, "left" if idx > cur else "right", abs(idx - cur) * STEP)
+            self._steps(cam, "left" if idx > cur else "right", abs(idx - cur))
         self.at[name] = idx
         if not verify:
             return 1.0
-        got, sim = self.locate(name)
-        if got == idx and sim >= KNOWN:
-            return sim
-        # drifted: anchor at the right stop and count again
-        self._to_right_stop(name, cam)
-        if idx:
-            self._steps(cam, "left", idx * STEP)
+        # closed loop: which way improves the match?
+        t = self._thumb(name); sim = similarity(t, target)
+        for _ in range(6):
+            if sim >= KNOWN:
+                break
+            got, _ = self.locate(name)
+            direction = "left" if got < idx else "right" if got > idx else None
+            if direction is None:
+                # best match is already the target but weakly: try a small nudge each way
+                self._hold(cam, "left", NUDGE); t2 = self._thumb(name); s2 = similarity(t2, target)
+                if s2 >= sim:
+                    sim = s2; continue
+                self._hold(cam, "right", 2 * NUDGE); t3 = self._thumb(name); s3 = similarity(t3, target)
+                if s3 >= sim:
+                    sim = s3; continue
+                self._hold(cam, "left", NUDGE); break
+            self._hold(cam, direction, NUDGE)
+            t = self._thumb(name); sim = similarity(t, target)
         self.at[name] = idx
-        got, sim = self.locate(name)
-        return sim if got == idx else 0.0
+        return sim
 
     # ---- scan
     def scan(self, camera: str = "", baseline: bool = False) -> str:
@@ -304,7 +317,7 @@ class RoomMemory:
                     "outside": bool(j.get("outside")), "tidy": j.get("tidy"), "mess": str(j.get("mess") or "")[:120], "thumb": t}
             stops.append(stop)
             log.info("scan %s stop %d: %s %s%s", name, k, stop["area"], stop["objects"], " OUTSIDE" if stop["outside"] else "")
-            self._steps(cam, "left", STEP)
+            self._hold(cam, "left", HOLD)
             t2 = self._thumb(name)
             if similarity(t2, t) >= SAME:
                 break                                      # left end stop: the line is complete
@@ -338,8 +351,8 @@ class RoomMemory:
         for st in ring:
             if st.get("outside"):
                 continue
-            hay = " ".join([st.get("area", ""), *st.get("objects", [])]).lower()
-            sc = sum(2 if w in st.get("area", "").lower() else 1 for w in words if w in hay)
+            area_w = set(re_words(st.get("area", ""))); obj_w = set(re_words(" ".join(st.get("objects", []))))
+            sc = sum(2 if w in area_w else 1 for w in words if w in area_w or w in obj_w)
             if sc > score:
                 best, score = st, sc
         if not best:
@@ -352,10 +365,7 @@ class RoomMemory:
     def nudge(self, camera: str, direction: str, steps: int = 1) -> str:
         name, cam, _ = self.ezviz._camera(camera)
         n = max(1, min(int(steps or 1), 10))
-        for i in range(n):
-            cam.move(direction, 5)
-            if i < n - 1:
-                time.sleep(STEP_GAP)
+        self._hold(cam, direction, 0.5 * n)
         self.at[name] = None                       # position now unknown; the next goto re-localises
         return f"moved the {name} camera {direction}" + (f" x{n}" if n > 1 else "")
 
