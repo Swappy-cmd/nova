@@ -180,6 +180,13 @@ class RoomMemory:
         self.look = look
         self.current: dict = {}           # camera -> (x, y) last commanded
 
+    def _settle(self, name: str, x: float, y: float) -> None:
+        """Wait for the motor: ~3 s for a small step, up to 9 s for a full swing
+        (frames taken earlier are motion-blurred and the map ends up wrong)."""
+        px, py = self.current.get(name) or (0.5, 0.9)
+        d = max(abs(x - px), abs(y - py))
+        time.sleep(min(9.0, 3.0 + 7.0 * d))
+
     # ---- movement with limits
     def goto(self, camera: str, x: float, y: float, settle: bool = True) -> str:
         name, cam, _ = self.ezviz._camera(camera)
@@ -189,9 +196,9 @@ class RoomMemory:
                 return f"not pointing there - that is the window side, outside the flat"
         x, y = min(1.0, max(0.0, x)), min(1.0, max(0.0, y))
         cam.move_coordinates(x, y)
-        self.current[name] = (x, y)
         if settle:
-            time.sleep(SETTLE_S)
+            self._settle(name, x, y)
+        self.current[name] = (x, y)
         return f"{name} camera at pan {x:.2f}, tilt {y:.2f}"
 
     def nudge(self, camera: str, direction: str, steps: int = 1) -> str:
@@ -208,8 +215,7 @@ class RoomMemory:
         positions, outside = [], 0
         for y in SCAN_Y:
             for x in SCAN_X:
-                cam.move_coordinates(x, y); self.current[name] = (x, y)
-                time.sleep(SETTLE_S)
+                cam.move_coordinates(x, y); self._settle(name, x, y); self.current[name] = (x, y)
                 ans = self.look(name, (
                     "Describe this camera view of a small flat for a room map. Reply with JSON only: "
                     '{"area": "two or three words (e.g. main door, kitchen counter, desk, bed, window)", '
@@ -290,7 +296,7 @@ class RoomMemory:
             if p.get("outside"):
                 continue
             b = base.get(f"{p['x']},{p['y']}", {})
-            cam.move_coordinates(p["x"], p["y"]); self.current[name] = (p["x"], p["y"]); time.sleep(SETTLE_S)
+            cam.move_coordinates(p["x"], p["y"]); self._settle(name, p["x"], p["y"]); self.current[name] = (p["x"], p["y"])
             ans = self.look(name, (
                 f"This view normally shows: {', '.join(b.get('objects') or p['objects'])}. "
                 "Compared with that, is anything out of place, left on the floor, piled up, or dirty? Reply with JSON only: "
