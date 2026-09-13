@@ -386,7 +386,10 @@ class Daemon:
                         except Exception:
                             t, nsp, lp = "", 1.0, -9.0
                         w = re.sub(r"[^a-z' ]", "", t.lower()).split()
-                        if len(w) >= 2 and nsp < 0.5 and lp > -1.0 and " ".join(w) not in _HALLUCINATIONS:
+                        if self.speaker.is_echo(t):
+                            # our own voice leaking past the echo canceller - never an interruption
+                            log.info("ignored my own voice while speaking (%r)", t[:40])
+                        elif len(w) >= 2 and nsp < 0.5 and lp > -1.0 and " ".join(w) not in _HALLUCINATIONS:
                             log.info("barge-in: user is talking over me (%s)", t[:60])
                             self._interrupt()
                         else:
