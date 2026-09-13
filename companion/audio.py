@@ -19,7 +19,7 @@ log = logging.getLogger("companion.audio")
 
 MIC_RATE = 16000        # what whisper and silero-vad want
 OUT_RATE = 24000        # what Kokoro produces
-MIN_QUANTUM = 1024      # see EchoCancel._floor_quantum
+MIN_QUANTUM = 512       # see EchoCancel._floor_quantum
 AEC_SRC = "companion_aec_src"
 AEC_SINK = "companion_aec_sink"
 FRAME_MS = 32           # silero-vad works on 512-sample (32 ms) frames at 16 kHz
@@ -62,12 +62,14 @@ class EchoCancel:
         self._floor_quantum(MIN_QUANTUM)
         return True
 
-    # The echo-cancel chain asks PipeWire for 10 ms; the ALSA driver rounds that
-    # down to a 256-sample cycle (5 ms) and this machine cannot keep it up while
-    # Nova is busy - measured W/Q 1.01 on the mic, tens of thousands of xruns,
-    # audible as crackle in every OTHER app's audio (YouTube, music). A 1024
-    # floor (21 ms) took W/Q to 0.27 and xruns to 0; Nova does not care about
-    # 16 ms of latency. Set while Nova runs, removed at stop.
+    # The echo-cancel chain asks PipeWire for 10 ms (480); the ALSA driver only
+    # runs power-of-two cycles and rounded that DOWN to 256 (5 ms), which this
+    # machine cannot keep up with while Nova is busy - measured W/Q 1.01 on the
+    # mic and tens of thousands of xruns, audible as crackle in every OTHER
+    # app's audio (YouTube, music). 1024 cured that but starved the 480-block
+    # echo-cancel nodes (~9k xruns = Nova's own voice choppy). 512 measured
+    # clean on both: mic W/Q 0.72, 0 xruns with a tone and Nova speaking at
+    # once. Set while Nova runs, removed at stop.
     def _floor_quantum(self, samples: Optional[int]) -> None:
         if not shutil.which("pw-metadata"):
             return
