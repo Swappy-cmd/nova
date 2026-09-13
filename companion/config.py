@@ -55,8 +55,8 @@ class Config:
     listen_mode: str = "always"        # always | name  (name: must start with the assistant's name)
     start_muted: bool = False
     mic: str = "auto"                  # "auto" = system default microphone, or a PipeWire source name
-    noise_suppression: bool = True     # WebRTC noise suppression in the processed mic chain
-    auto_gain: bool = True             # WebRTC automatic gain control
+    noise_suppression: bool = False    # WebRTC noise suppression - costs half a CPU core on this laptop (heat -> throttling -> audio pops)
+    auto_gain: bool = False            # WebRTC automatic gain control - same cost; whisper copes without it
     vad_threshold: float = 0.55        # 0.3 = sensitive, 0.8 = only clear speech
     silence_ms: int = 900              # pause that ends a finished-sounding sentence
     max_pause_ms: int = 2000           # pause that ends an unfinished-sounding one
