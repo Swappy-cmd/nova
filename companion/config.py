@@ -65,7 +65,7 @@ class Config:
     freeze_seconds: float = 5.0        # after user input, pause automation this long
     max_history_turns: int = 30        # turns kept in the live context
     memory_top_k: int = 8
-    screen_feed_idle_s: float = 600.0  # close the live screen feed (and GNOME's sharing indicator) after this idle time
+    screen_feed_idle_s: float = 60.0   # close the live screen feed after this idle time - while open, GNOME streams the screen non-stop (heat)
     keep_awake: bool = True            # while Nova runs, stop GNOME blanking/locking the screen and suspending on idle
     notify: bool = True
     greet: bool = True                 # say a short line when started (proves audio works)
