@@ -1191,12 +1191,16 @@ class Daemon:
         self.devices.click(button, count)
         return where.replace("pointer on", f"clicked {button} on", 1)
 
+    _GENERIC_TARGET = re.compile(r"^(the |this |current )?(page|screen|window|content|view|document|it|down|up|feed|area)?$", re.I)
+
     def scroll_at(self, amount: int, target: str = "") -> str:
         """Scroll where it makes sense: over the target if given, else where
         the pointer already is, else the middle of the screen (scrolling
         happens under the pointer; a pointer parked on the panel scrolls nothing)."""
         if not self.cfg.allow_control:
             raise ControlError("mouse control is disabled (ai config allow_control true)")
+        if target and self._GENERIC_TARGET.match(target.strip()):
+            target = ""                     # "the page" names nothing to aim at
         if target:
             self.point_at(target=target)
         elif self.devices.position() is None:
