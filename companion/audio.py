@@ -58,6 +58,12 @@ class EchoCancel:
             if "module-echo-cancel" in line and AEC_SRC in line:
                 _pactl("unload-module", line.split()[0])
         subprocess.run(["pkill", "-f", "^pw-cli -m load-module libpipewire-module-echo-cancel"], capture_output=True)
+        if AEC_SRC in _pactl("list", "short", "sources").stdout:
+            # loaded by the PipeWire daemon itself (~/.config/pipewire/pipewire.conf.d/50-nova-echo-cancel.conf):
+            # real-time, always there, suspended while unused. Nothing to start or stop.
+            self.module_id = "pipewire.conf.d"
+            log.info("echo-cancel: using the daemon-loaded module (%d-sample block)", AEC_BLOCK)
+            return True
         b = lambda v: "true" if v else "false"
         capture = f"capture.props = {{ target.object = \"{source_master}\" }} " if source_master else ""
         spec = (f"{{ node.latency = {AEC_BLOCK}/48000 library.name = aec/libspa-aec-webrtc "
@@ -98,7 +104,7 @@ class EchoCancel:
                 proc.wait(timeout=3)
             except Exception:
                 proc.kill()
-        if self.module_id:
+        if self.module_id and self.module_id != "pipewire.conf.d":
             log.info("echo-cancel unloaded")
         self.module_id = None
 
