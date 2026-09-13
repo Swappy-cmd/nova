@@ -76,6 +76,10 @@ class Config:
     discord_token: str = ""            # ai discord setup - Nova on your phone through a private Discord bot
     discord_owner_id: str = ""         # set by pairing (ai discord pair); the only user the bot listens to
     cameras: dict = field(default_factory=dict)   # name -> RTSP url (ai camera add NAME URL); holds the camera password, stays local
+    ezviz_account: str = ""            # ai camera login - EZVIZ cloud account for pan/tilt, night vision, siren, motion events
+    ezviz_password: str = ""           # stays in this file only
+    ezviz_region: str = "apiieu.ezvizlife.com"   # auto-corrected on first login
+    camera_serials: dict = field(default_factory=dict)   # name -> EZVIZ serial (filled by ai camera login)
     verify_pointer: bool = True        # after moving to a described target, look again and correct once
     web_search: bool = True
 

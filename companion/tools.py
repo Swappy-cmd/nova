@@ -210,6 +210,19 @@ def _camera(ctx, question: str, camera: str = ""):
     return ctx.look_at_camera(question, camera or "")
 
 
+@tool("camera_control", "Operate a home camera: action 'move' (value: left/right/up/down, steps 1-10), "
+      "'night_vision' / 'sleep' / 'privacy' / 'audio' / 'auto_track' / 'motion_alerts' (value on/off, or empty to ask), "
+      "'siren' (sound the camera's alarm; value 'stop' to stop), 'events' (recent motion/alarm events), 'status'. "
+      "To SEE through the camera use look_at_camera instead.",
+      {"action": {"type": "string", "enum": ["move", "night_vision", "sleep", "privacy", "audio", "auto_track",
+                                             "motion_alerts", "siren", "events", "status"]},
+       "value": {"type": "string"}, "steps": {"type": "integer"}, "camera": {"type": "string"}}, ["action"])
+def _camera_control(ctx, action: str, value: str = "", steps: int = 1, camera: str = ""):
+    if SELFTEST:
+        return f"(self-test) would {action} {value} on camera {camera or '(default)'}"
+    return ctx.ezviz.control(action, camera or "", value or "", int(steps or 1))
+
+
 _TARGET = {"type": "string", "description": "What to aim at, in words, as a person would say it: 'the Me avatar "
            "at the top right', 'the blue Post button', 'the search box'. Preferred over x, y."}
 
