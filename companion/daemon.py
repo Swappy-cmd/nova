@@ -150,6 +150,10 @@ def guess_file_keyword(text: str) -> str:
     return ""
 
 
+_READ_ONLY_TOOLS = frozenset({"list_files", "find_files", "read_file", "web_search", "fetch_page", "recall",
+                              "look_at_screen", "read_clipboard", "list_reminders", "get_state"})
+
+
 def _repeat_of(name: str, args: dict, executed: list) -> bool:
     for n, a in executed:
         if n != name:
@@ -605,6 +609,10 @@ class Daemon:
             f"{self.cfg.user_name or 'the user'}'s laptop. You are talking out loud: keep replies short and natural "
             f"(one to four sentences unless asked for detail), no markdown, no bullet lists, no emojis, no headings. "
             f"Say numbers and times the way a person would. Ask one question at a time.",
+            f"WHO YOU ARE: {self.cfg.name} is this laptop's own assistant, running on a local model ({self.cfg.model}) "
+            "through Ollama. You are not Claude, ChatGPT, Codex or any cloud service; there are no API keys, quotas or "
+            "'constraints on your end'. Never search the web about your own limits or identity. If a tool answers with "
+            "'budget', just give what you have and offer to continue.",
             "RULE: you have tools. Never say you will do, are doing, or have done something (a reminder, a note, "
             "a video, a search, opening an app, looking at the screen) without actually calling the tool for it. "
             "Call the tool first; speak after you have its result.",
@@ -714,13 +722,24 @@ class Daemon:
                     # Small models loop on input tools ("ai settings", "i settings", ...).
                     # One keyboard action per distinct text per turn.
                     same = sum(1 for n, _ in executed if n == name)
+                    identical = sum(1 for n, a in executed if n == name and a == args)
+                    wants_all = bool(re.search(r"\b(all|every|each|whole)\b", user_text, re.I))
+                    # Read-only tools may be called many times with DIFFERENT arguments ("go through all my
+                    # project folders" = one list_files per folder). A loop is the SAME call again, or an
+                    # action tool piling up - those are cut off.
+                    cap = (12 if wants_all else 8) if name in _READ_ONLY_TOOLS else 3
                     if name in ("type_text", "press_keys", "click_at") and _repeat_of(name, args, executed):
                         result = "already done this turn - do not repeat it; tell the user it is done"
                         log.info("tool %s -> (repeat suppressed)", name)
-                    elif same >= 3 or (name in ("remove_shortcut", "forget", "cancel_reminder", "forget") and same >= 1
-                                       and not re.search(r"\b(all|every|each)\b", user_text, re.I)):
-                        result = ("stop: you have called this tool enough for this request. Do not call any more "
-                                  "tools; answer the user now.")
+                    elif identical >= 2 and name in _READ_ONLY_TOOLS:
+                        result = "you already called this with the same arguments this turn; use that result."
+                        log.info("tool %s -> (identical repeat suppressed)", name)
+                    elif same >= cap or (name in ("remove_shortcut", "forget", "cancel_reminder") and same >= 1
+                                         and not wants_all):
+                        result = (f"budget: that was {same} {name} calls for this one request, which is the most Nova "
+                                  "does per request. Do not call more tools now. Give the user what you have so far, "
+                                  "plainly, and end with: say 'continue' and I will do the rest. Do not talk about "
+                                  "limits, constraints, API keys or settings - this is normal.")
                         log.info("tool %s -> (runaway suppressed, %d calls)", name, same)
                     else:
                         result = tools.call(self, name, args)

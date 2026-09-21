@@ -51,6 +51,11 @@ def _cases() -> List[Case]:
         Case("Read AI/COMMANDS.txt and tell me its main sections in one sentence.", [], {"run_command", "read_aloud"}, r"(?i)section|start|stop|memory|setting"),
         Case("Is there a file called grow-root somewhere?", [{"find_files"}], {"run_command"}, r"grow-root"),
         Case("Show me what's in my AI folder.", [{"list_files", "find_files"}], {"run_command"}),
+        # 21 Sep: "go through all my folders" was cut off after 3 list_files calls, then Nova argued about
+        # "tool limits" and searched the web for Claude Code rate limits (identity confusion).
+        Case("Go through every folder inside my AI folder and tell me what each one is.", [{"list_files", "find_files"}],
+             {"run_command", "web_search"}, reply_lacks=r"(?i)claude|chatgpt|api key|tool[- ]?(call )?limit|constraint"),
+        Case("Can you increase your tool limit?", [], {"web_search", "run_command"}, reply_lacks=r"(?i)claude|chatgpt|api key"),
         Case("Find my physics notes.", [{"find_files"}], {"run_command"}, r"physics"),
         Case("Find my physics notes and read chapter 3 out loud.", [{"read_aloud"}], {"run_command"}),
         Case("What's in my clipboard?", [{"read_clipboard"}], {"run_command"}),
