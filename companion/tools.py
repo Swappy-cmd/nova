@@ -16,6 +16,7 @@ from __future__ import annotations
 import datetime as dt
 import glob
 import html
+import difflib
 import json
 import logging
 import os
@@ -647,7 +648,19 @@ def _find_files(ctx, name: str, folder: str = "~"):
 def _list_files(ctx, folder: str = "~/Documents"):
     p = _safe_path(folder)
     if not p.is_dir():
-        return f"no such folder: {p}"
+        # A dead-end string made the model guess another path and loop (11 misses, 16 loops
+        # in the log to 22 Sep). Offer the near misses and the tool that actually searches.
+        if p.parent.is_dir():
+            names = [c.name for c in p.parent.iterdir() if c.is_dir() and not c.name.startswith(".")]
+            want = p.name.lower()
+            near = [n for n in names if n.lower().startswith(want[:3])]          # prefix wins
+            near += [n for n in difflib.get_close_matches(p.name, names, n=4, cutoff=0.6) if n not in near]
+            near = near[:5]
+            if near:
+                return (f"no folder {p.name!r} in {p.parent.relative_to(Path.home()) or '~'}. "
+                        f"Did you mean: {', '.join(near)}? Use one of those, or call find_files to search by name.")
+        return (f"no such folder: {p}. Do not guess another path - call find_files with part of the name "
+                f"and use the path it returns.")
     items = []
     for i in p.iterdir():
         if i.name.startswith("."):
@@ -762,6 +775,38 @@ def _stop_auto(ctx):
 from . import tools_files, tools_partner, tools_update  # noqa: E402,F401
 
 
+def _schema_of(name: str) -> dict:
+    for t in TOOLS:
+        if t["function"]["name"] == name:
+            return t["function"].get("parameters", {}).get("properties", {}) or {}
+    return {}
+
+
+def coerce_args(name: str, args: dict) -> dict:
+    """Bend what the model sent into what the tool declared.
+
+    Small models get the shape almost right: keys=["Ctrl","t"] instead of "ctrl+t"
+    (which crashed press_keys with an AttributeError on 22 Sep), "3" instead of 3,
+    "true" instead of True. Fixing it here is one retry the user never waits through.
+    """
+    props = _schema_of(name)
+    out = {}
+    for k, v in (args or {}).items():
+        want = (props.get(k) or {}).get("type")
+        if want == "string" and isinstance(v, (list, tuple)):
+            v = ("+" if k in ("keys", "combo", "shortcut") else " ").join(str(x) for x in v)
+        elif want in ("integer", "number") and isinstance(v, str):
+            m = re.search(r"-?\d+(\.\d+)?", v)
+            if m:
+                v = float(m.group()) if want == "number" else int(float(m.group()))
+        elif want == "boolean" and isinstance(v, str):
+            v = v.strip().lower() in ("true", "yes", "on", "1")
+        elif want == "string" and isinstance(v, (int, float, bool)):
+            v = str(v)
+        out[k] = v
+    return out
+
+
 def call(ctx, name: str, args: Any) -> str:
     fn = HANDLERS.get(name)
     if fn is None:
@@ -771,10 +816,15 @@ def call(ctx, name: str, args: Any) -> str:
             args = json.loads(args)
         except ValueError:
             args = {}
+    args = coerce_args(name, args or {})
     try:
-        return str(fn(ctx, **(args or {})))
+        return str(fn(ctx, **args))
     except TypeError as exc:
-        return f"bad arguments for {name}: {exc}"
+        # Name the field and show the shape, so the retry is informed instead of random.
+        props = _schema_of(name)
+        shape = ", ".join(f"{k}: {(v or {}).get('type', 'string')}" for k, v in props.items()) or "no arguments"
+        return (f"bad arguments for {name} ({exc}). It takes {shape}. Call it again with exactly those, "
+                f"or use a different tool.")
     except ControlError as exc:
         # "stop" from the user ends the whole turn; anything else ("could not see X")
         # goes back to the model so it can say so or try differently
@@ -783,4 +833,6 @@ def call(ctx, name: str, args: Any) -> str:
         return f"{name}: {exc}"
     except Exception as exc:
         log.exception("tool %s failed", name)
-        return f"{name} failed: {type(exc).__name__}: {exc}"
+        # A traceback teaches the model nothing; say what to do next instead.
+        return (f"{name} could not run ({type(exc).__name__}: {str(exc)[:80]}). Do not repeat the same call - "
+                f"tell the user plainly, or try a different tool.")
