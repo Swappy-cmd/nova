@@ -108,3 +108,34 @@ class TestArgumentCoercion(unittest.TestCase):
         out = tools.call(None, "list_files", {"folder": "AI/compan"})
         self.assertIn("companion", out)
         self.assertIn("find_files", out)
+
+
+class TestToolsetNarrowing(unittest.TestCase):
+    """The model used to get all 51 tools (~19.6 k chars) whenever the router was unsure,
+    and those were the turns that sprayed 27-44 calls. Core + implied instead - but every
+    rare tool must still arrive when the request clearly needs it."""
+
+    def _offered(self, text):
+        from companion import tools
+        from companion.config import Config
+        from companion.daemon import _CORE_TOOLS, _lexical_tools, _missing_tools
+        full = tools.offered(Config.load())
+        names = _CORE_TOOLS | _missing_tools(text, set()) | _lexical_tools(text, full)
+        return {t["function"]["name"] for t in full if t["function"]["name"] in names}, len(full)
+
+    def test_a_plain_request_gets_a_short_list(self):
+        picked, total = self._offered("remind me at 6 to call mom")
+        self.assertLess(len(picked), 20, "a simple request must not carry the whole toolset")
+        self.assertLess(len(picked), total)
+        self.assertIn("set_reminder", picked)
+
+    def test_rare_tools_still_arrive_when_the_request_implies_them(self):
+        for text, need in [("can you look at the camera", "look_at_camera"),
+                           ("scan the room please", "camera_control"),
+                           ("work with chatgpt on my notes", "start_partner_loop"),
+                           ("switch to the smarter model", "set_model"),
+                           ("make a study video from my physics notes", "make_study_video"),
+                           ("run the command uname -a", "run_command"),
+                           ("delete the file test.md", "delete_file")]:
+            picked, _ = self._offered(text)
+            self.assertIn(need, picked, f"{need} unreachable for {text!r}")
