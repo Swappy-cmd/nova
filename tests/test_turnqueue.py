@@ -25,15 +25,36 @@ def _stub():
     d.state = "listening"
     d._confirm = None
     d.last_turn = None
-    d.cfg = types.SimpleNamespace(listen_mode="always", name="Nova", hold_reply="Okay.", notify=False)
+    d.cfg = types.SimpleNamespace(listen_mode="always", name="Nova", hold_reply="Okay.", notify=False,
+                                  terse=True)
     d.videos = types.SimpleNamespace(busy=False)
     d.macros = types.SimpleNamespace(match=lambda t: None)
-    d.speaker = types.SimpleNamespace(speaking=threading.Event(), say=lambda *a: None, stop=lambda: None)
+    said = []
+    d.speaker = types.SimpleNamespace(speaking=threading.Event(), say=said.append, stop=lambda: None)
+    d.said = said
     d.guard = types.SimpleNamespace(frozen=False, abort=threading.Event())
     d._gen_stop = threading.Event()
     d._ensure_loaded = lambda: None
     d._touch = lambda: None
     return d
+
+
+class TestTerseAck(unittest.TestCase):
+    def test_name_on_its_own_gets_a_sound_and_never_reaches_the_model(self):
+        d = _stub()
+        d._turn = lambda *a, **k: self.fail("the model must not be called for a bare name")
+        for text in ("Hey Nova", "Nova?", "nova"):
+            d.said.clear()
+            out = Daemon.on_utterance(d, text, "voice")
+            self.assertIn(out, Daemon._ACKS)
+            self.assertEqual(d.said, [out])
+
+    def test_a_name_with_a_request_still_goes_to_the_model(self):
+        d = _stub()
+        seen = []
+        d._turn = lambda text, speak=True: (seen.append(text), "ok")[1]
+        Daemon.on_utterance(d, "Nova, what time is it?", "voice")
+        self.assertEqual(seen, ["Nova, what time is it?"])
 
 
 class TestVoiceBacklog(unittest.TestCase):
@@ -66,3 +87,24 @@ class TestVoiceBacklog(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestArgumentCoercion(unittest.TestCase):
+    """22 Sep: the model sent keys=["Ctrl","t"]; press_keys crashed with an AttributeError
+    and handed the model a Python traceback, which taught it nothing."""
+
+    def test_list_of_keys_becomes_a_combination(self):
+        from companion.tools import coerce_args
+        self.assertEqual(coerce_args("press_keys", {"keys": ["Ctrl", "t"]}), {"keys": "Ctrl+t"})
+        self.assertEqual(coerce_args("press_keys", {"keys": ["Enter"]}), {"keys": "Enter"})
+
+    def test_numbers_and_booleans_arrive_as_the_declared_type(self):
+        from companion.tools import coerce_args
+        self.assertEqual(coerce_args("scroll", {"amount": "5"}), {"amount": 5})
+        self.assertEqual(coerce_args("type_text", {"text": 42}), {"text": "42"})
+
+    def test_a_missing_folder_suggests_the_near_miss_and_names_find_files(self):
+        from companion import tools
+        out = tools.call(None, "list_files", {"folder": "AI/compan"})
+        self.assertIn("companion", out)
+        self.assertIn("find_files", out)

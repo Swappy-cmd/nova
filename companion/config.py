@@ -25,6 +25,7 @@ class Config:
     name: str = "Nova"                 # how the assistant refers to itself
     style: str = ""                    # tone/personality instructions the user has asked for (set by voice: "talk more casually")
     hold_reply: str = "Okay."          # what Nova says to "give me a second" (it then waits to be addressed by name)
+    terse: bool = True                 # confirm finished actions in a few words; "Nova?" on its own gets a sound, not a speech
     barge_in: bool = True              # let the user interrupt Nova by talking over it
     barge_in_ms: int = 800             # how long you must be talking before Nova stops (then it checks it was words)
     user_name: str = ""                # filled in by the user, or learned

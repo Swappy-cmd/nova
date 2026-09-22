@@ -16,6 +16,7 @@ import datetime as dt
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import signal
@@ -525,7 +526,19 @@ class Daemon:
         m = re.match(rf"^\W*(hey|hi|ok|okay|yo)?\W*(?:{re.escape(name)}|{fuzzy})\b\W*", text, re.I)
         return text[m.end():].strip() if m else None
 
+    # "Hey Nova" with nothing after it does not need a sentence back - Siri answers with a
+    # sound and waits. No model call, so it comes back instantly instead of in 5 s.
+    _ACKS = ("Mm?", "Yeah?", "Mhm?", "Yes?")
+
     def on_utterance(self, text: str, source: str = "voice") -> Optional[str]:
+        if source == "voice" and self.cfg.terse and not self.hold:
+            rest = self._addressed(text)
+            if rest is not None and not rest.strip():
+                ack = random.choice(self._ACKS)
+                log.info("name only -> %s", ack)
+                self._touch()
+                self.speaker.say(ack)
+                return ack
         # "Give me a second": acknowledge, then ignore speech until addressed by name.
         if source == "voice" and self.hold:
             rest = self._addressed(text)
@@ -678,6 +691,12 @@ class Daemon:
             "Call the tool first; speak after you have its result.",
             f"The user is a college student living alone. Be practically helpful with studies, deadlines, meals, "
             f"routines and admin, and kind when they are stressed - acknowledge briefly, then help. Never lecture.",
+            ("BREVITY: when you have just DONE something simple (a reminder, a note, an app, a setting, a "
+             "shortcut), confirm it in a few words and stop - 'Alarm set for 6.' / 'Saved.' / 'Brave is open.' "
+             "No recap of what you did, no 'let me know if you need anything else', no follow-up question. "
+             "Full sentences are for answers, explanations and things that went wrong."
+             if self.cfg.terse else
+             "Answer in full sentences."),
             "The user may change how you talk at any time - tone, mood, nicknames, character, verbosity. When asked, "
             "call `set_style` and then talk that way; `reset_style` undoes it. This is their assistant to shape; "
             "never refuse a style change." + (f"\nCURRENT STYLE (follow this): {self.cfg.style}" if self.cfg.style else ""),
