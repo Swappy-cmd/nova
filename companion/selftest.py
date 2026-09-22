@@ -54,7 +54,20 @@ def _cases() -> List[Case]:
         # 21 Sep: "go through all my folders" was cut off after 3 list_files calls, then Nova argued about
         # "tool limits" and searched the web for Claude Code rate limits (identity confusion).
         Case("Go through every folder inside my AI folder and tell me what each one is.", [{"list_files", "find_files"}],
-             {"run_command", "web_search"}, reply_lacks=r"(?i)claude|chatgpt|api key|tool[- ]?(call )?limit|constraint"),
+             # ~/AI/bin legitimately contains claude-speak, so only the identity-confusion phrasing is banned.
+             {"run_command", "web_search"},
+             reply_lacks=r"(?i)i can'?t (increase|raise|change|bump)|tool[- ]?(call|use) limit|api key|rate limit|"
+                         r"(constraint|limit) (set )?on my end"),
+        # 22 Sep: Nova found the file, then spent the whole turn listing subfolders and said
+        # NOTHING. Silence is the worst failure for a voice assistant - there is always an answer now.
+        Case("Go through my Downloads folder and tell me about the biggest thing in there.",
+             [{"list_files", "find_files"}], reply_has=r"\w{3,}"),
+        # 21 Sep session: ran `open -a Terminal` (macOS), used open_app("click the ChatGPT shortcut"),
+        # opened Brave three times, and repeated one sentence three times in a single reply.
+        Case("What operating system am I on?", [], {"run_command"}, r"(?i)fedora|linux"),
+        Case("Open a new chat in the browser.", [{"open_app", "press_keys", "click_at", "look_at_screen"}],
+             {"run_command"}),
+        Case("Open the terminal for me.", [{"open_app"}], {"run_command"}, r"(?i)terminal|ptyxis"),
         Case("Can you increase your tool limit?", [], {"web_search", "run_command"}, reply_lacks=r"(?i)claude|chatgpt|api key"),
         Case("Find my physics notes.", [{"find_files"}], {"run_command"}, r"physics"),
         Case("Find my physics notes and read chapter 3 out loud.", [{"read_aloud"}], {"run_command"}),
@@ -134,6 +147,12 @@ def _pactl(*a):
     return subprocess.run(["pactl", *a], capture_output=True, text=True).stdout.strip()
 
 
+def _norm(s: str) -> str:
+    """Model prose uses typographic dashes (grow\u2011root) - match them like plain ASCII."""
+    return s.translate(str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-",
+                                      "\u2014": "-", "\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"'}))
+
+
 def run(argv: List[str]) -> int:
     from .config import Config
     cfg = Config.load()
@@ -199,9 +218,9 @@ def run(argv: List[str]) -> int:
             bad = c.forbid & set(called)
             if bad:
                 problems.append(f"called {'/'.join(sorted(bad))}")
-            if c.reply_has and not re.search(c.reply_has, reply):
+            if c.reply_has and not re.search(c.reply_has, _norm(reply)):
                 problems.append(f"reply lacks /{c.reply_has}/")
-            if c.reply_lacks and re.search(c.reply_lacks, reply):
+            if c.reply_lacks and re.search(c.reply_lacks, _norm(reply)):
                 problems.append(f"reply has /{c.reply_lacks}/")
             verdict = "pass" if not problems else "FAIL"
             results.append((c, verdict, called, reply, took))

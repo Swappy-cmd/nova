@@ -18,6 +18,13 @@ KOKORO_REPO = "hexgrad/Kokoro-82M"
 OUT_RATE = 24000
 
 
+# Words this household says that whisper does not expect ("ChatGPT" came back as "JGBT",
+# 21 Sep). An initial_prompt biases decoding towards them; it is never transcribed itself.
+_VOCAB = ("Nova, Ab, Claude, ChatGPT, Codex, Ollama, ComfyUI, SwarmUI, Fooocus, Blender, MeshForge, Studio, "
+          "LinkedIn, WhatsApp, Discord, Brave, Firefox, Fedora, Linux, GNOME, terminal, Tailscale, RVCE, "
+          "Kokoro, whisper, Qwen, GPT-OSS, LoRA, VRAM, GPU, RTX 5090, Manim, Hunyuan, screenshot, workflow.")
+
+
 class SpeechError(Exception):
     pass
 
@@ -93,7 +100,8 @@ class Whisper:
         self.load()
         with self._lock:
             segs, _ = self._model.transcribe(audio16k, beam_size=1, language=self.language,
-                                             vad_filter=False, condition_on_previous_text=False)
+                                             vad_filter=False, condition_on_previous_text=False,
+                                             initial_prompt=_VOCAB)
             segs = list(segs)
         text = " ".join(s.text.strip() for s in segs).strip()
         if not segs:

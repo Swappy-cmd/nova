@@ -53,6 +53,7 @@ class Speaker:
         self._pending = ""
         self.speaking = threading.Event()
         self.recent = ""                      # last ~600 chars sent to the speaker; barge-in compares against it
+        self._said_this_turn: set = set()     # spoken sentences of the current turn (repeat filter)
 
     # ------------------------------------------------------------ input
     def feed(self, text_delta: str) -> None:
@@ -76,6 +77,7 @@ class Speaker:
         if self._pending.strip():
             self._say(self._pending)
         self._pending = ""
+        self._said_this_turn.clear()          # a new turn may legitimately repeat a sentence
         with self._lock:
             if self._q is not None:
                 self._q.put(None)         # end of this utterance's stream
@@ -91,6 +93,12 @@ class Speaker:
         s = clean_for_speech(sentence)
         if not s or not re.search(r"[A-Za-z0-9]", s):
             return
+        # Every tool round emits its own narration, so the user heard "Okay, let me look at
+        # the screen." three times in one turn (21 Sep). Say each sentence once per turn.
+        key = re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+        if key and key in self._said_this_turn:
+            return
+        self._said_this_turn.add(key)
         with self._lock:
             if self._thread is None or not self._thread.is_alive():
                 self._start_locked()
