@@ -226,7 +226,9 @@ def _dedupe_sentences(text: str) -> str:
     """Drop sentences the turn already said. Each tool round narrates, so the raw reply
     reads "Okay, let me look at the screen." three times over (21 Sep)."""
     out, seen = [], set()
-    for part in re.split(r"(?<=[.!?])\s+", text):
+    # Split on sentence ends even when the model runs them together without a space
+    # ("Brave is open.Brave is open." - 22 Sep), and keep the spacing readable.
+    for part in re.split(r"(?<=[.!?])(?:\s+|(?=[A-Z\u201c'\"]))", text):
         key = re.sub(r"[^a-z0-9]+", " ", part.lower()).strip()
         if key and key in seen:
             continue
@@ -726,8 +728,10 @@ class Daemon:
             f"The user is a college student living alone. Be practically helpful with studies, deadlines, meals, "
             f"routines and admin, and kind when they are stressed - acknowledge briefly, then help. Never lecture.",
             ("BREVITY: when you have just DONE something simple (a reminder, a note, an app, a setting, a "
-             "shortcut), confirm it in a few words and stop - 'Alarm set for 6.' / 'Saved.' / 'Brave is open.' "
-             "No recap of what you did, no 'let me know if you need anything else', no follow-up question. "
+             "shortcut), confirm it in a few words and stop - 'Alarm set for 6.' / 'Saved to groceries.' / "
+             "'Brave is open.' Always NAME the thing you acted on - the file, the app, the time, the folder - "
+             "'Found heretic-master.zip in AI', never 'found the file'. Short is not vague. "
+             "No recap of the steps, no 'let me know if you need anything else', no follow-up question. "
              "Full sentences are for answers, explanations and things that went wrong."
              if self.cfg.terse else
              "Answer in full sentences."),
@@ -802,6 +806,7 @@ class Daemon:
         self._compact_history()
         msgs = [{"role": "system", "content": self._system_prompt(user_text)}] + self.history
         toolset = self._route_tools(user_text)
+        offered_names = {t["function"]["name"] for t in toolset}
         reply_parts: List[str] = []
         called: set = set()
         executed: List[tuple] = []
@@ -834,6 +839,16 @@ class Daemon:
                 for call in pending_calls:
                     fn = call.get("function", {})
                     name, args = fn.get("name", ""), fn.get("arguments", {})
+                    # A tool the model was NOT offered this turn is refused before it counts as
+                    # called: the history still holds earlier turns, so "run the command uname -a"
+                    # from five cases earlier came back mid-scroll (22 Sep). Narrowing is a rule.
+                    if name not in offered_names:
+                        result = (f"{name} is not available for this request. Use one of: "
+                                  f"{', '.join(sorted(offered_names)[:8])} - or answer the user directly.")
+                        log.info("tool %s(%s) -> (not offered this turn)", name, json.dumps(args)[:80])
+                        msgs.append({"role": "tool", "content": result, "tool_name": name})
+                        self.history.append({"role": "tool", "content": result, "tool_name": name})
+                        continue
                     called.add(name)
                     self.last_tools.append({"name": name, "args": args})
                     self._note_active_file(args if isinstance(args, dict) else {})
