@@ -139,3 +139,17 @@ class TestToolsetNarrowing(unittest.TestCase):
                            ("delete the file test.md", "delete_file")]:
             picked, _ = self._offered(text)
             self.assertIn(need, picked, f"{need} unreachable for {text!r}")
+
+
+class TestReplyDedupe(unittest.TestCase):
+    def test_sentences_run_together_without_a_space_are_still_deduped(self):
+        from companion.daemon import _dedupe_sentences as d
+        self.assertEqual(d("Brave is open.Brave is open."), "Brave is open.")
+        self.assertEqual(d("Okay, let me look. Okay, let me look. Then I click."),
+                         "Okay, let me look. Then I click.")
+
+    def test_ordinary_replies_are_untouched(self):
+        from companion.daemon import _dedupe_sentences as d
+        for text in ("Found it in AI/MORNING-REPORT.md.",
+                     "I opened Brave. Do you want chatgpt.com or something else?"):
+            self.assertEqual(d(text), text)
