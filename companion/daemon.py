@@ -195,6 +195,33 @@ def notify(cfg: Config, title: str, body: str = "", ms: int = 3000) -> None:
         pass
 
 
+# The ten tools that are ~80 % of all real use (ai tools), plus the few a conversation
+# needs to stay honest. When the router is unsure, Nova used to hand the model all 51
+# tools - ~19.6 k chars of schema - and those are exactly the turns that sprayed 27-44
+# calls (21 Sep). Core + whatever the request clearly implies is offered instead.
+_CORE_TOOLS = frozenset({"find_files", "read_file", "read_aloud", "list_files", "open_app",
+                         "look_at_screen", "set_reminder", "remember", "recall", "update_state",
+                         "save_note", "current_datetime", "web_search"})
+
+
+def _lexical_tools(user_text: str, offered: List[dict]) -> set:
+    """Rare tools stay reachable: match the request's own words against tool names and
+    descriptions ("camera" -> camera_control, "chatgpt" -> the partner tools)."""
+    words = {w for w in re.findall(r"[a-z]{4,}", user_text.lower())}
+    if not words:
+        return set()
+    hits = set()
+    for t in offered:
+        f = t["function"]
+        name_words = set(f["name"].lower().split("_"))
+        if words & name_words:
+            hits.add(f["name"]); continue
+        desc = set(re.findall(r"[a-z]{4,}", f.get("description", "").lower()))
+        if len(words & desc) >= 2:
+            hits.add(f["name"])
+    return hits
+
+
 def _dedupe_sentences(text: str) -> str:
     """Drop sentences the turn already said. Each tool round narrates, so the raw reply
     reads "Okay, let me look at the screen." three times over (21 Sep)."""
@@ -641,8 +668,15 @@ class Daemon:
         which is exactly the pre-router behaviour."""
         full = tools.offered(self.cfg)
         self.last_route = None
+
+        def narrowed(extra=frozenset()):
+            names_ = _CORE_TOOLS | set(extra) | _missing_tools(user_text, set()) | _lexical_tools(user_text, full)
+            picked = [t for t in full if t["function"]["name"] in names_]
+            log.info("tools offered: %d of %d", len(picked), len(full))
+            return picked or full
+
         if not self.cfg.router_enabled or not full:
-            return full
+            return narrowed()
         names = [t["function"]["name"] for t in full]
         descs = {t["function"]["name"]: t["function"]["description"] for t in full}
         goal = (self.cstate.sections.get("Working on") or [""])[0] if self.cstate.sections else ""
@@ -650,9 +684,9 @@ class Daemon:
         d = self.router.route(snap, user_text, descs, same_as_reasoning=(self.router.model == self.llm.model))
         self.last_route = d
         if not d.ok or d.error:
-            return full
+            return narrowed()
         if d.tool == SEVERAL:
-            return full
+            return narrowed()
         # Nova supplements the router: tools the deterministic intent layer already
         # knows this request needs are always offered, so a single-tool pick cannot
         # strip a chained request ("find X, read it, remind me") of its other steps.
