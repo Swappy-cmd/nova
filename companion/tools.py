@@ -372,6 +372,13 @@ def _open(ctx, target: str):
         return f"opened {t}"
     ranked = find_apps(t)
     if not ranked:
+        # The model uses open_app as a do-anything tool ("click the ChatGPT shortcut",
+        # "open a new chat in the browser") and then loops on "not installed" (21 Sep).
+        verbs = re.match(r"(?i)\s*(click|press|type|search|look|see|check|scroll|go to|navigate|find|start a|open a new)\b", t)
+        if verbs or len(t.split()) > 3:
+            return (f"{target!r} is not an application name, so there is nothing to launch. open_app only takes a name "
+                    f"like 'Brave' or 'terminal'. To act inside an app that is already open use click_at, type_text, "
+                    f"press_keys or look_at_screen instead - pick one of those now.")
         return f"no application matching {target!r} is installed"
     top = ranked[0][0]
     ties = [e for sc, e in ranked if sc == top]
@@ -384,10 +391,12 @@ def _open(ctx, target: str):
         return (f"several apps fit {target!r}: {names}. Ask the user which one they want, then call "
                 f"set_app_alias('{t.lower()}', '<chosen app name>') and open it.")
     e = ties[0]
+    # Always hand back the name so the reply can say WHICH app opened - "your browser is
+    # open" leaves the user guessing which one Nova picked.
     if SELFTEST:
-        return f"(self-test) would launch {e['name']} ({e['stem']})"
+        return f"(self-test) would launch {e['name']} ({e['stem']}) - tell the user you opened {e['name']} by name"
     subprocess.Popen(["gtk-launch", e["file"].name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return f"launched {e['name']}"
+    return f"launched {e['name']} - tell the user you opened {e['name']} by name"
 
 
 @tool("set_app_alias", "Remember which installed app a word means, so open_app never has to ask again: "
@@ -540,7 +549,9 @@ def _read_aloud(ctx, path: str, from_heading: str = ""):
 
 _SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".cache", ".local", ".config",
               ".steam", ".wine", ".wine-texmod", ".var", ".npm", ".nv", ".pki", ".mozilla", "site-packages",
-              "Games", "steamapps", "compatdata", "pinokio", "GooglePhotosBackup"}
+              "Games", "steamapps", "compatdata", "pinokio", "GooglePhotosBackup",
+              # Backup copies mirror the whole home folder: every hit would appear twice.
+              "backup", "backups", ".backup", "backup-local", "nova-versions"}
 _DOC_DIRS = ("Documents", "Desktop", "AI", "Downloads", "Pictures", "Videos", "Music", "College", "Projects")
 _BINARY_EXT = {".dll", ".so", ".o", ".pyc", ".exe", ".bin", ".dat", ".pak", ".assets", ".resource", ".ress",
                ".class", ".jar", ".a", ".lib", ".pdb", ".dylib", ".wasm", ".safetensors", ".gguf", ".pth", ".ckpt"}

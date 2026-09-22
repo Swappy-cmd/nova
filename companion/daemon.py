@@ -107,6 +107,11 @@ _INTENT_TOOLS = [
     (re.compile(r"\S+\.(md|txt|py|json|csv|pdf|toml|yaml|yml|sh|html)\b", re.I),
      {"read_file", "read_aloud", "find_files", "write_file", "replace_in_file", "make_study_video", "list_files"}),
     (re.compile(r"\bclipboard\b", re.I), {"read_clipboard"}),
+    # Folders must be looked at, never described from memory ("go through every folder in my AI folder").
+    (re.compile(r"\b(go through|look (in|at|inside)|show me|list|what('s| is) (in|inside)|open up|check)\b"
+                r".{0,40}\b(folders?|directory|directories|sub[- ]?folders?)\b|"
+                r"\b(every|each|all (of )?(my|the)?) ?(sub[- ]?)?folders?\b", re.I),
+     {"list_files", "find_files"}),
     # A file referred to by description must be located with a file tool, not asked about.
     (re.compile(r"\b(my|the|that|this) (\w+ ){0,2}(notes?|file|report|document|essay|assignment|pdf|sheet|slides?|readme)\b", re.I),
      {"find_files", "read_file", "read_aloud", "list_files", "make_study_video"}),
@@ -187,6 +192,36 @@ def notify(cfg: Config, title: str, body: str = "", ms: int = 3000) -> None:
             _NOTIFY_ID.write_text(r.stdout.strip())
     except (OSError, subprocess.SubprocessError):
         pass
+
+
+def _dedupe_sentences(text: str) -> str:
+    """Drop sentences the turn already said. Each tool round narrates, so the raw reply
+    reads "Okay, let me look at the screen." three times over (21 Sep)."""
+    out, seen = [], set()
+    for part in re.split(r"(?<=[.!?])\s+", text):
+        key = re.sub(r"[^a-z0-9]+", " ", part.lower()).strip()
+        if key and key in seen:
+            continue
+        seen.add(key)
+        out.append(part)
+    return " ".join(out).strip()
+
+
+def _machine_facts() -> str:
+    """What computer this is. Without it the model guesses macOS: it ran `open -a Terminal`
+    and the vision model reported "a Brave window on macOS" (21 Sep)."""
+    try:
+        pretty = next(l.split("=", 1)[1].strip().strip('"') for l in
+                      Path("/etc/os-release").read_text().splitlines() if l.startswith("PRETTY_NAME="))
+    except (OSError, StopIteration):
+        pretty = "Linux"
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "GNOME")
+    session = os.environ.get("XDG_SESSION_TYPE", "wayland")
+    return (f"THIS COMPUTER: {pretty}, {desktop} on {session}, bash shell, user's home is {Path.home()}. "
+            f"It is NOT macOS and NOT Windows: there is no `open`, no `osascript`, no Finder, no Spotlight. "
+            f"Terminal app is Ptyxis ('terminal'); browsers are Brave and Firefox; files app is Nautilus ('files'). "
+            f"If you do run a command it is bash, so Linux syntax only - but files are found and read with "
+            f"find_files/read_file/list_files, NEVER with run_command.")
 
 
 class Daemon:
@@ -613,6 +648,7 @@ class Daemon:
             "through Ollama. You are not Claude, ChatGPT, Codex or any cloud service; there are no API keys, quotas or "
             "'constraints on your end'. Never search the web about your own limits or identity. If a tool answers with "
             "'budget', just give what you have and offer to continue.",
+            _machine_facts(),
             "RULE: you have tools. Never say you will do, are doing, or have done something (a reminder, a note, "
             "a video, a search, opening an app, looking at the screen) without actually calling the tool for it. "
             "Call the tool first; speak after you have its result.",
@@ -641,6 +677,13 @@ class Daemon:
             "again. Once confirmed, do all the steps without narrating each one; look at the screen between steps "
             "to check; report only the result or a problem. If the user starts using the mouse or keyboard you "
             "pause automatically. Single-step requests ('open ZapZap', 'press enter') need no plan - just do them. "
+            "PICK THE RIGHT TOOL. `open_app` takes an APPLICATION NAME only ('Brave', 'terminal', 'files') - never a "
+            "sentence like 'open a new chat' or 'click the icon'. To act inside an app that is already open: "
+            "`click_at`/`move_mouse` with what you see, `type_text` to type, `press_keys` for keys, `look_at_screen` "
+            "to see. To open a website, open the browser once, then press ctrl+l, type the address and press Enter - "
+            "do NOT call open_app again for a page. One open_app call per app: if it answered 'launched X', X is "
+            "already open, so move on. After open_app, name the app you opened in your reply "
+            "('Brave is open'), never just 'your browser'.",
             "MOUSE: to click or hover on something, call `click_at` / `move_mouse` with `target` = the thing in the "
             "user's words ('the avatar at the top right'); Nova finds it, moves there, checks it landed. Do exactly "
             "what was asked - 'hover' means move_mouse, not click; 'scroll the feed' means scroll with that target. "
@@ -835,7 +878,29 @@ class Daemon:
             reply_parts.append(str(exc))
         finally:
             self.speaker.flush()
-        reply = " ".join(p.strip() for p in reply_parts if p.strip()).strip()
+        reply = _dedupe_sentences(" ".join(p.strip() for p in reply_parts if p.strip()).strip())
+        # Silence guard: tools ran and the model said nothing at all (it spent the turn
+        # browsing). A voice assistant must always answer - ask once more with no tools,
+        # then fall back to a plain sentence so the user is never left with silence.
+        if not reply and called and not stop.is_set():
+            log.info("no words after %d tool call(s) - asking for the answer with tools off", len(self.last_tools))
+            msgs.append({"role": "user", "content": "(system: you called tools but said nothing to the user. Answer "
+                                                    "them now in one or two spoken sentences using the tool results "
+                                                    "above. Do not call any more tools.)"})
+            last = ""
+            try:
+                for chunk in self.llm.chat_stream(msgs, think=self.cfg.think, stop=stop.is_set):
+                    if "content" in chunk:
+                        last += chunk["content"]
+            except LlmError as exc:
+                log.error("silence guard: %s", exc)
+            reply = last.strip()
+            if not reply:
+                names = ", ".join(dict.fromkeys(t["name"] for t in self.last_tools))
+                reply = (f"I ran {names} but could not put the answer together. Ask me again and I will be more specific."
+                         if names else "Sorry, I did not manage an answer there. Could you say that again?")
+            if self._speak_turn:
+                self.speaker.say(reply)
         # Stale-answer guard: a reply identical to an earlier one in this session
         # (after tools ran for a different request) is the model echoing context.
         earlier = {m["content"].strip() for m in self.history[:-1] if m.get("role") == "assistant" and m.get("content")}
@@ -1126,9 +1191,11 @@ class Daemon:
         if not (W and H):
             W, H = w, h
         self._last_shot = (w, h)
-        prompt = (f"This is a screenshot of the user's screen. {question}\n"
-                  "Answer concretely. If asked to find something clickable, give its position on a 0-1000 grid "
-                  "of this image as (x, y) - x from the left edge, y from the top.")
+        # Say what desktop this is: the vision model described a Brave window as "on macOS" (21 Sep).
+        prompt = (f"This is a screenshot of a Fedora Linux desktop running GNOME (not macOS, not Windows). "
+                  f"{question}\n"
+                  "Answer concretely, describing only what is visible. If asked to find something clickable, give "
+                  "its position on a 0-1000 grid of this image as (x, y) - x from the left edge, y from the top.")
         try:
             desc = self._vision(prompt, b64)
         except LlmError as exc:
