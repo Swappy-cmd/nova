@@ -265,6 +265,8 @@ class Daemon:
         self.resting = False
         self.hold = False                # "give me a second": listen, but act only when addressed by name
         self._turn_lock = threading.Lock()
+        self._voice_lock = threading.Lock()
+        self._voice_pending: List[str] = []   # said while a turn was running; answered together
         self._gen_stop = threading.Event()
         self._confirm: Optional[Dict[str, Any]] = None
         self._last_shot: Optional[tuple] = None      # (w, h) of the last screenshot given to the model
@@ -551,10 +553,18 @@ class Daemon:
             self.hold = False            # typing to it counts as addressing it
             self.state = "muted" if self.muted else "listening"
         # "Stop" is handled here, before the model, so it works mid-automation.
-        if _STOP.match(text) and (self.speaker.speaking.is_set() or self.state.startswith("tool") or self.guard.frozen):
-            log.info("stop word heard")
+        # A stop must land while Nova is THINKING too - on 22 Sep "Hey Nova, Stop!" arrived
+        # mid-thought, missed this branch, and was queued like a normal request instead.
+        busy = (self.speaker.speaking.is_set() or self.state.startswith("tool") or self.guard.frozen
+                or self._turn_lock.locked() or bool(self._voice_pending))
+        if _STOP.match(text) and busy:
+            log.info("stop word heard (%s)", self.state)
             self.guard.abort.set()
             self._interrupt()
+            with self._voice_lock:                     # drop everything queued behind it
+                dropped, self._voice_pending = len(self._voice_pending), []
+            if dropped:
+                log.info("dropped %d queued utterance(s) on stop", dropped)
             return "stopped"
         # "That was wrong" - record the previous turn for the test suite, no model involved.
         if _FLAG.match(text) and self.last_turn:
@@ -592,9 +602,23 @@ class Daemon:
             if source != "remote":
                 self.speaker.say(reply)
             return reply
+        if source == "voice":
+            with self._voice_lock:
+                self._voice_pending.append(text)
         self._ensure_loaded()
         with self._turn_lock:
-            if source != "voice":
+            if source == "voice":
+                # Everything said while the last turn ran is one thought, answered once.
+                # Queuing them separately made Nova reply to minute-old requests (22 Sep).
+                with self._voice_lock:
+                    if not self._voice_pending:
+                        log.info("already answered with an earlier utterance: %s", text[:60])
+                        return None
+                    batch, self._voice_pending = self._voice_pending, []
+                if len(batch) > 1:
+                    log.info("answering %d queued utterances together", len(batch))
+                text = " ".join(batch)
+            else:
                 log.info("%s: %s", {"text": "typed", "remote": "remote"}.get(source, source), text)
             return self._turn(text, speak=(source != "remote"))
 
