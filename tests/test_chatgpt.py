@@ -120,6 +120,45 @@ class Login(unittest.TestCase):
         self.assertEqual(login_state({**g, "body": "This browser or app may not be secure"}), "google_blocked")
 
 
+class NavigationRetry(unittest.TestCase):
+    def test_read_survives_the_page_changing_address(self):
+        from companion.chatgpt import ChatGPT
+        calls = {"n": 0}
+
+        class FakePage:
+            def evaluate(self, js, arg=None):
+                calls["n"] += 1
+                if calls["n"] < 3:
+                    raise RuntimeError("Page.evaluate: Execution context was destroyed, most likely because of a navigation")
+                return {"ok": True}
+
+            def wait_for_load_state(self, *a, **k):
+                pass
+
+        g = object.__new__(ChatGPT)
+        g._page = FakePage()
+        import companion.chatgpt as cg
+        real_sleep = cg.time.sleep
+        cg.time.sleep = lambda s: None
+        try:
+            self.assertEqual(g._eval("x"), {"ok": True})
+        finally:
+            cg.time.sleep = real_sleep
+        self.assertEqual(calls["n"], 3)
+
+    def test_other_errors_are_not_swallowed(self):
+        from companion.chatgpt import ChatGPT
+
+        class FakePage:
+            def evaluate(self, js, arg=None):
+                raise ValueError("SyntaxError in script")
+
+        g = object.__new__(ChatGPT)
+        g._page = FakePage()
+        with self.assertRaises(ValueError):
+            g._eval("x")
+
+
 class PageScripts(unittest.TestCase):
     """The page-reading JavaScript against the saved real page, in headless Chromium."""
 

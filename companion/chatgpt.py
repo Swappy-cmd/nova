@@ -533,9 +533,33 @@ class ChatGPT:
                 continue
         return None
 
+    _NAVIGATING = ("Execution context was destroyed", "navigation", "Cannot find context", "Target closed",
+                   "frame was detached")
+
+    def _eval(self, js: str, arg=None):
+        """page.evaluate that survives ChatGPT changing its address mid-read (a new chat moves
+        / -> /uc/<id>; 24 Sep a read landing on that moment killed the whole exchange)."""
+        last = None
+        for attempt in range(6):
+            try:
+                return self._page.evaluate(js) if arg is None else self._page.evaluate(js, arg)
+            except Exception as exc:
+                last = exc
+                if not any(k in str(exc) for k in self._NAVIGATING):
+                    raise
+                log.info("page was navigating (%s); retrying", str(exc).splitlines()[0][:80])
+                try:
+                    self._page.wait_for_load_state("domcontentloaded", timeout=10000)
+                except Exception:
+                    pass
+                time.sleep(0.5 + attempt * 0.5)
+        raise ChatGPTError(f"the page kept navigating: {last}")
+
     def _raw(self) -> dict:
         try:
-            return self._page.evaluate(_JS_MESSAGES)
+            return self._eval(_JS_MESSAGES)
+        except ChatGPTError:
+            raise
         except Exception as exc:
             raise ChatGPTError(f"cannot read messages: {exc}")
 
@@ -561,7 +585,7 @@ class ChatGPT:
             except Exception:
                 pass
         try:
-            snap = self._page.evaluate(_JS_PAGE)
+            snap = self._eval(_JS_PAGE)
         except Exception as exc:
             raise ChatGPTError(f"cannot read the page: {exc}")
         return login_state(snap)
@@ -669,7 +693,7 @@ class ChatGPT:
     def _dismiss_dialogs(self) -> None:
         """A leftover login/upsell dialog would swallow the typing."""
         try:
-            snap = self._page.evaluate(_JS_PAGE)
+            snap = self._eval(_JS_PAGE)
             if snap.get("dialog"):
                 self._page.keyboard.press("Escape"); time.sleep(0.4)
         except Exception:
@@ -759,8 +783,8 @@ class ChatGPT:
         cleaned innerText only if the copy button gave nothing."""
         try:
             for attempt in range(3):
-                self._page.evaluate(_JS_HOOK)
-                r = self._page.evaluate(_JS_COPY, [message_id, _COPY_BTN])
+                self._eval(_JS_HOOK)
+                r = self._eval(_JS_COPY, [message_id, _COPY_BTN])
                 if r.get("text"):
                     return r["text"], "copy"
                 log.info("copy capture attempt %d failed for %s: %s", attempt + 1, message_id[:8], r.get("error"))
@@ -783,7 +807,7 @@ class ChatGPT:
         the user's real pointer does not move), measure again, repeat. A target that cannot move
         further (top/bottom of the conversation) stops the loop."""
         self._connect()
-        w0 = w = self._page.evaluate(_JS_WHERE, [message_id, block])
+        w0 = w = self._eval(_JS_WHERE, [message_id, block])
         if w.get("error"):
             raise ChatGPTError(w["error"])
         for _ in range(8):
@@ -794,7 +818,7 @@ class ChatGPT:
             self._page.mouse.move(w["x"], w["y"])
             self._page.mouse.wheel(0, w["delta"])
             time.sleep(0.35)
-            w = self._page.evaluate(_JS_WHERE, [message_id, block])
+            w = self._eval(_JS_WHERE, [message_id, block])
         r = {**w, "before": w0["st"], "after": w["st"], "moved": w["st"] != w0["st"]}
         log.info("chatgpt scroll to %s (%s): %s -> %s, on screen %s", message_id[:8], block, r["before"], r["after"],
                  r["on_screen"])
