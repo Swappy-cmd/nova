@@ -340,7 +340,7 @@ class Devices:
             self.activity.note_injection()
             time.sleep(0.08)
 
-    def scroll(self, clicks: int) -> None:
+    def scroll(self, clicks: int) -> int:
         """Positive = down. Wheel clicks are sent one at a time, paced like a
         human flick, so every app registers each one (a burst of 10 in 1 ms is
         what made scrolling feel like nothing happened)."""
@@ -354,7 +354,7 @@ class Devices:
             except RuntimeError as exc:
                 raise ControlError(str(exc))
             time.sleep(0.15)                       # let smooth-scrolling settle before a screenshot
-            return
+            return clicks
         from evdev import ecodes as e
         step = -1 if clicks > 0 else 1
         for _ in range(abs(clicks)):
@@ -364,3 +364,4 @@ class Devices:
                 self._mouse.syn()
             self.activity.note_injection()
             time.sleep(0.05)
+        return clicks

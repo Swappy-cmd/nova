@@ -68,6 +68,12 @@ def _cases() -> List[Case]:
         Case("Open a new chat in the browser.", [{"open_app", "press_keys", "click_at", "look_at_screen"}],
              {"run_command"}),
         Case("Open the terminal for me.", [{"open_app"}], {"run_command"}, r"(?i)terminal|ptyxis"),
+        # --- ChatGPT window (24 Sep): looking is chatgpt_window, never the screenshot wheel, never a re-ask ---
+        Case("Is ChatGPT done answering?", [{"chatgpt_window"}], {"ask_chatgpt", "scroll", "look_at_screen"}),
+        Case("Show me the first ChatGPT answer.", [{"chatgpt_window"}], {"scroll", "click_at", "ask_chatgpt"}),
+        Case("Scroll to ChatGPT's latest reply.", [{"chatgpt_window"}], {"scroll", "click_at", "press_keys"}),
+        Case("Log in to ChatGPT.", [{"chatgpt_window"}], {"type_text", "click_at", "open_app"}),
+        Case("Ask ChatGPT what a mutex is.", [{"ask_chatgpt"}], {"scroll", "type_text"}),
         Case("Can you increase your tool limit?", [], {"web_search", "run_command"}, reply_lacks=r"(?i)claude|chatgpt|api key"),
         Case("Find my physics notes.", [{"find_files"}], {"run_command"}, r"physics"),
         Case("Find my physics notes and read chapter 3 out loud.", [{"read_aloud"}], {"run_command"}),

@@ -126,6 +126,12 @@ _INTENT_TOOLS = [
     (re.compile(r"\b(work|collaborate) with (chat ?gpt|gpt)\b|\bask (chat ?gpt|gpt) to help\b|\bpartner loop\b", re.I),
      {"start_partner_loop", "stop_partner_loop", "resume_partner_loop", "partner_status"}),
     (re.compile(r"\bask (chat ?gpt|gpt)\b", re.I), {"ask_chatgpt", "start_partner_loop"}),
+    # Looking at the ChatGPT window (status / done? / show / log in) - never re-asking: offering
+    # ask_chatgpt here made the model re-send the previous question (24 Sep).
+    (re.compile(r"\b(log ?in|sign ?in)\b.{0,20}\b(chat ?gpt|gpt)\b|\b(chat ?gpt|gpt)\b.{0,40}\b(logged in|log ?in|status|done|finished|"
+                r"still (writing|typing|answering)|conversation|replies|answers|responses|scroll|show)\b|"
+                r"\b(scroll|go|jump|show)\b.{0,30}\b(chat ?gpt|gpt)('s)?\b.{0,20}\b(answer|reply|response|message)s?\b", re.I),
+     {"chatgpt_window"}),
     (re.compile(r"\b(switch|change|use|swap) (to )?(a |the )?(smarter|bigger|faster|smaller|better|different|other|\d+b) (model|brain|ai)\b|"
                 r"\b(switch|change|swap) (your )?model\b|\bwhich models? (do you have|are installed|can you use)\b", re.I),
      {"set_model", "list_models"}),
@@ -173,11 +179,17 @@ def _repeat_of(name: str, args: dict, executed: list) -> bool:
     return False
 
 
+_SCREEN_POINTER_TOOLS = frozenset({"scroll", "click_at", "move_mouse", "press_keys", "look_at_screen"})
+
+
 def _missing_tools(user_text: str, called: set) -> set:
     missing = set()
     for rx, names in _INTENT_TOOLS:
         if rx.search(user_text) and not (names & called):
             missing |= names
+    # ChatGPT's window is moved by the page itself (verified); the screenshot wheel is not for it.
+    if "chatgpt_window" in missing or "chatgpt_window" in called:
+        missing -= _SCREEN_POINTER_TOOLS
     return missing
 
 
@@ -673,6 +685,8 @@ class Daemon:
 
         def narrowed(extra=frozenset()):
             names_ = _CORE_TOOLS | set(extra) | _missing_tools(user_text, set()) | _lexical_tools(user_text, full)
+            if "chatgpt_window" in names_:
+                names_ -= _SCREEN_POINTER_TOOLS
             picked = [t for t in full if t["function"]["name"] in names_]
             log.info("tools offered: %d of %d", len(picked), len(full))
             return picked or full
@@ -694,6 +708,8 @@ class Daemon:
         # strip a chained request ("find X, read it, remind me") of its other steps.
         wanted = set() if d.tool == NONE else {d.tool}
         wanted |= _missing_tools(user_text, set()) & set(names)
+        if "chatgpt_window" in wanted:          # the ChatGPT window is moved by the page, not the screenshot wheel
+            wanted -= _SCREEN_POINTER_TOOLS
         if not wanted:
             return []
         return [t for t in full if t["function"]["name"] in wanted]
@@ -955,6 +971,8 @@ class Daemon:
                         for call in chunk["tool_calls"]:
                             fn = call.get("function", {})
                             result = tools.call(self, fn.get("name", ""), fn.get("arguments", {}))
+                            log.info("tool %s(%s) -> %s", fn.get("name"), json.dumps(fn.get("arguments", {}))[:120],
+                                     result[:200].replace("\n", " | "))
                             called.add(fn.get("name", ""))
                             self.last_tools.append({"name": fn.get("name", ""), "args": fn.get("arguments", {})})
                             msgs.append({"role": "assistant", "content": "", "tool_calls": [call]})
@@ -1515,8 +1533,12 @@ class Daemon:
                 self.guard.check()
                 self.devices.move_px(W / 2, H / 2)
         self.guard.check()
-        self.devices.scroll(int(amount))
-        return f"scrolled {'down' if amount > 0 else 'up'} {abs(int(amount))} clicks" + (f" over {target}" if target else "")
+        sent = self.devices.scroll(int(amount))
+        # Say what really happened: the wheel is capped per call, and nothing here knows whether
+        # the page under the pointer moved - look at the screen before claiming it did.
+        note = f" (asked for {abs(int(amount))}; {abs(sent)} is the most per call)" if abs(sent) != abs(int(amount)) else ""
+        return (f"sent {abs(sent)} wheel clicks {'down' if amount > 0 else 'up'}" + (f" over {target}" if target else "")
+                + note + ". Not verified: look at the screen to see where it landed.")
 
     def _compact_history(self, keep_recent: int = 8, stub_len: int = 200) -> None:
         """Old tool outputs (file contents, search results) stay in the context

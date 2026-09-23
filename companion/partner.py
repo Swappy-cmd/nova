@@ -65,7 +65,10 @@ def _atomic_write(path: Path, data: dict) -> None:
 class Partner:
     def __init__(self, daemon) -> None:
         self.d = daemon
-        self.gpt = ChatGPT(on_event=lambda s: log.info("phase: chatgpt %s", s))
+        cfg = getattr(daemon, "cfg", None)
+        self.gpt = ChatGPT(cdp_url=f"http://127.0.0.1:{getattr(cfg, 'chatgpt_port', 9222)}",
+                           email=getattr(cfg, "chatgpt_email", ""), replies_dir=DATA_DIR / "chatgpt",
+                           on_event=lambda s: log.info("phase: chatgpt %s", s))
         self.state: Dict[str, Any] = self._load()
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -203,6 +206,6 @@ class Partner:
                 if self._stop.is_set():
                     break
                 report += "\n(The user has now answered; continue.)"
-            message = FOLLOWUP.format(report=report[:6000])
+            message = FOLLOWUP.format(report=report)
         self._ev("STOPPED")
         self._save(status="stopped")

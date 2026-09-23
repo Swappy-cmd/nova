@@ -188,7 +188,12 @@ def _clipboard(ctx):
         out = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, text=True, timeout=5).stdout
     except Exception as exc:
         return f"clipboard unavailable: {exc}"
-    return out[:8000] or "(clipboard is empty)"
+    if not out:
+        return "(clipboard is empty)"
+    if len(out) > 8000:     # say so, or the model reports a mid-sentence cut as "the last line" (seen 24 Sep)
+        return (out[:8000] + f"\n[... clipboard continues: {len(out) - 8000} more characters not shown; "
+                f"{len(out)} in total. Its real last line is: {out.rstrip().splitlines()[-1][:200]!r}]")
+    return out
 
 
 # ---------------------------------------------------------------- screen
