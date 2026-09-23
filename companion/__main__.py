@@ -11,6 +11,8 @@
   companion model [NAME]     list installed models / switch Nova's brain
   companion shortcut [add|remove|run]   voice shortcuts: phrase -> actions, no model involved
   companion partner browser|start "goal"|status|stop|resume|ask "q"   work with ChatGPT automatically
+  companion chatgpt [status|browser|login|ask "q"|show [N]|check]   Nova's own ChatGPT window (logged in, verified)
+  companion secret set|clear|status chatgpt   store the ChatGPT password in the GNOME keyring (never in files)
   companion remember "fact"
   companion recall "query"
   companion facts            list memory
@@ -414,20 +416,7 @@ def cmd_partner(args):
        ai partner ask "question"     one question, prints the full reply"""
     sub = args[0] if args else "status"
     if sub == "browser":
-        import shutil, urllib.request
-        try:
-            urllib.request.urlopen("http://127.0.0.1:9222/json/version", timeout=2).read()
-            print("Brave already has its debugging port open. Open https://chatgpt.com there and log in if needed."); return 0
-        except Exception:
-            pass
-        if subprocess.run(["pgrep", "-f", "app/brave/brave"], capture_output=True).returncode == 0:
-            print("Brave is running WITHOUT the debugging port. Close every Brave window (Ctrl-Shift-Q), then run this again.")
-            return 1
-        cmd = (["flatpak", "run", "com.brave.Browser"] if shutil.which("flatpak") else ["brave-browser"]) + \
-              ["--remote-debugging-port=9222", "https://chatgpt.com/"]
-        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        print("starting Brave with the debugging port; log in to ChatGPT there if asked, then: ai partner status")
-        return 0
+        return cmd_chatgpt(["browser"])
     if sub == "start" and len(args) >= 2:
         r = _send({"cmd": "partner", "sub": "start", "goal": " ".join(args[1:])}, 30)
     elif sub == "ask" and len(args) >= 2:
@@ -1011,6 +1000,85 @@ def cmd_config(args):
     print(f"{key} = {val!r}  (restart to apply)"); return 0
 
 
+
+def _gpt(launch=True):
+    from .chatgpt import ChatGPT
+    from .config import DATA_DIR
+    cfg = Config.load()
+    return ChatGPT(cdp_url=f"http://127.0.0.1:{cfg.chatgpt_port}", email=cfg.chatgpt_email, launch=launch,
+                   replies_dir=DATA_DIR / "chatgpt", on_event=lambda e: print("  ·", e))
+
+
+def cmd_chatgpt(args):
+    """ai chatgpt                  login state + the conversation (which reply answers which prompt)
+       ai chatgpt browser          start Nova's own Brave (own profile, maximised) on ChatGPT
+       ai chatgpt login            log in (remembered account, else email + keyring password)
+       ai chatgpt quit | restart   close Nova's browser properly (never kill it: it comes back with dialogs)
+       ai chatgpt ask "question"   send, wait until GPT is done, scroll to the answer, print it whole
+       ai chatgpt show [N]         scroll to exchange N (default: latest) and confirm it is on screen
+       ai chatgpt check            live self-check against the real page (see chatgpt_check.py)"""
+    sub = args[0] if args else "status"
+    if sub == "check":
+        from .chatgpt_check import main as check
+        return check(args[1:])
+    from .chatgpt import ChatGPTError
+    g = _gpt()
+    try:
+        if sub == "browser":
+            g.connect(); print("Nova's ChatGPT window is up:", g.url, "-", g.page_state().replace("_", " ")); return 0
+        if sub == "login":
+            print(g.ensure_logged_in()); return 0
+        if sub in ("quit", "close"):
+            print(g.quit_browser()); return 0
+        if sub == "restart":
+            print(g.quit_browser()); g.connect(); print("restarted:", g.page_state().replace("_", " ")); return 0
+        if sub == "ask" and len(args) >= 2:
+            r = g.ask(" ".join(args[1:]))
+            if g.note:
+                print(f"(note: {g.note})")
+            print(f"--- turn {r.turns_before + 1}, reply {r.id[:8]}, {len(r.text)} chars via {r.source}, saved {r.saved_to}\n")
+            print(r.text); return 0
+        if sub == "show":
+            r = g.show_turn(int(args[1]) if len(args) > 1 else 0)
+            print(f"turn {r['turn']}/{r['of']}: scrolled {r['before']} -> {r['after']}, on screen: {r['on_screen']}")
+            print(f"  you: {r['prompt']!r}\n  GPT: {r['reply_start']!r}{'' if r['done'] else ' (still writing)'}")
+            return 0 if r["on_screen"] else 1
+        print("state:", g.page_state().replace("_", " "))
+        for t in g.conversation():
+            st = "done" if t["done"] else ("writing" if t["reply_id"] else "waiting")
+            print(f"  {t['n']:>2}. you [{t['prompt_id'][:8]}]: {t['prompt'][:70]!r}")
+            print(f"      GPT [{t['reply_id'][:8] or '-'}] {st}, {len(t['reply'])} chars: {t['reply'][:70]!r}")
+        return 0
+    except ChatGPTError as exc:
+        print(f"ChatGPT: {exc}"); return 1
+    finally:
+        g.close()
+
+
+def cmd_secret(args):
+    """ai secret set chatgpt     asks for the password (not echoed) and stores it in the GNOME keyring
+       ai secret clear chatgpt   removes it
+       ai secret status chatgpt  says whether one is stored (never prints it)"""
+    import getpass
+    import shutil
+    sub = args[0] if args else "status"
+    name = args[1] if len(args) > 1 else "chatgpt"
+    if not shutil.which("secret-tool"):
+        print("secret-tool is not installed (package libsecret)"); return 1
+    attrs = ["service", "nova", "account", name]
+    if sub == "set":
+        pw = getpass.getpass(f"password for {name} (not shown): ")
+        if not pw:
+            print("nothing stored"); return 1
+        r = subprocess.run(["secret-tool", "store", f"--label=Nova: {name}"] + attrs, input=pw, text=True)
+        pw = ""
+        print("stored in the GNOME keyring" if r.returncode == 0 else "could not store it"); return r.returncode
+    if sub == "clear":
+        subprocess.run(["secret-tool", "clear"] + attrs); print("cleared"); return 0
+    from .chatgpt import keyring_password
+    print(f"{name}: " + ("a password is stored" if keyring_password(name) else "nothing stored")); return 0
+
+
 COMMANDS = {
     "start": cmd_start, "stop": cmd_stop, "status": cmd_status, "talk": cmd_talk, "_daemon": cmd_daemon,
     "mute": _simple("mute"), "unmute": _simple("unmute"), "toggle": _simple("toggle"),
@@ -1019,7 +1087,7 @@ COMMANDS = {
     "remember": cmd_remember, "recall": cmd_recall, "facts": cmd_facts, "forget": cmd_forget,
     "reminders": cmd_reminders, "remind": cmd_remind, "hotkeys": cmd_hotkeys, "config": cmd_config,
     "state": cmd_state, "flag": _simple("flag"), "estop": cmd_estop, "chat": cmd_chat, "mic": cmd_mic, "settings": cmd_settings,
-    "model": cmd_model, "shortcut": cmd_shortcut, "shortcuts": cmd_shortcut, "partner": cmd_partner, "update": cmd_update, "discord": cmd_discord, "camera": cmd_camera, "cameras": cmd_camera, "video": cmd_video, "_supervisor": lambda a: __import__("companion.supervisor", fromlist=["main"]).main(),
+    "model": cmd_model, "shortcut": cmd_shortcut, "shortcuts": cmd_shortcut, "partner": cmd_partner, "chatgpt": cmd_chatgpt, "secret": cmd_secret, "update": cmd_update, "discord": cmd_discord, "camera": cmd_camera, "cameras": cmd_camera, "video": cmd_video, "_supervisor": lambda a: __import__("companion.supervisor", fromlist=["main"]).main(),
     "test": lambda args: __import__("companion.selftest", fromlist=["run"]).run(args),
 }
 

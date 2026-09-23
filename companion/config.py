@@ -83,6 +83,8 @@ class Config:
     camera_serials: dict = field(default_factory=dict)   # name -> EZVIZ serial (filled by ai camera login)
     verify_pointer: bool = True        # after moving to a described target, look again and correct once
     web_search: bool = True
+    chatgpt_email: str = ""          # the account Nova logs in to ChatGPT with (the password lives in the GNOME keyring: ai secret set chatgpt)
+    chatgpt_port: int = 9222           # debugging port of Nova's own Brave (dedicated profile, see chatgpt.py)
 
     @classmethod
     def load(cls) -> "Config":

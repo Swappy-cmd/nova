@@ -1,0 +1,134 @@
+{
+ "logged_out": {
+  "host": "chatgpt.com",
+  "path": "/uc/6ab42514-c030-83ea-8816-b8bba4afbac8",
+  "buttons": [
+   "Close sidebar",
+   "New chat",
+   "Images",
+   "Plugins",
+   "Deep research",
+   "See plans and pricing",
+   "Settings",
+   "Help",
+   "Log in",
+   "ChatGPT",
+   "Log in",
+   "Sign up for free",
+   "Reply with the line K004437A, then two sentences about rivers, then the line END-K004437A. Nothing else.",
+   "Copy response",
+   "Share",
+   "Reply with the line K004437B, then a numbered list of 25 one-sentence facts about the moon, then a short python code block that prints hello, then the line END-K004437B. Nothing else.",
+   "Copy code",
+   "Copy response",
+   "Share",
+   "Reply with the line K004437C, then one sentence about tea, then the line END-K004437C. Nothing else.",
+   "Copy response",
+   "Share",
+   "Log in",
+   "Add files and more",
+   "Start dictation",
+   "Send message"
+  ],
+  "inputs": [
+   {
+    "type": "file",
+    "name": "",
+    "id": "octane-mobile-composer-photos-input",
+    "ac": ""
+   },
+   {
+    "type": "file",
+    "name": "",
+    "id": "octane-mobile-composer-files-input",
+    "ac": ""
+   },
+   {
+    "type": "file",
+    "name": "",
+    "id": "octane-mobile-composer-camera-input",
+    "ac": ""
+   }
+  ],
+  "frames": [
+   "https://chatgpt.com/backend-api/sentinel/frame.html?sv=20260810913b"
+  ],
+  "composer": true,
+  "dialog": [],
+  "accounts": [],
+  "body": "New chat\nImages\nPlugins\nDeep research\nSee plans and pricing\nSettings\nHelp\nGet responses tailored to you\n\nLog in to get answers based on saved chats, plus create images and upload files.\n\nLog in\nChatGPT\nLog in\nSign up for free\nYou said:\n\nReply with the line K004437A, then two sentences about rivers, then the line END-K004437A. Nothing else.\n\nChatGPT said:\n\nK004437A\nRivers are flowing bodies of water that shape landscapes and support ecosystems. They provide water for communities, agriculture, and wildlife.\nEND-K004437A\n\nYou said:\n\nReply with the line K004437B, then a numbered list of 25 one-sentence facts about the moon, then a short python code block that prints hello, then the line END-K004437B. Nothing else.\n\nChatGPT said:\n\nK004437B\n\nThe Moon is Earth's only natural satellite.\n\nThe Moon orbits Earth at an average distance of about 384,400 kilometers.\n\nThe Moon is about 4.5 billion years old.\n\nThe Moon has a diameter of about 3,474 kilometers.\n\nThe Moon's gravity is about one-sixth as strong as Earth's gravity.\n\nThe Moon has no substantial atmosphere like Earth's.\n\nThe Moon's surface is covered with craters, mountains, valleys, and plains.\n\nThe dark plains on the Moon are called maria.\n\nThe Moon reflects sunlight rather than producing its own visible light.\n\nThe Moon rotates on its axis.\n\nThe Moon takes about 27.3 days to orbit Earth relative to the stars.\n\nThe Moon's rotation period is also about 27.3 days.\n\nThe Moon is tidally locked to Earth.\n\nTidal locking means that nea"
+ },
+ "login_dialog": {
+  "host": "chatgpt.com",
+  "path": "/uc/6ab42514-c030-83ea-8816-b8bba4afbac8",
+  "buttons": [
+   "Close sidebar",
+   "New chat",
+   "Images",
+   "Plugins",
+   "Deep research",
+   "See plans and pricing",
+   "Settings",
+   "Help",
+   "Log in",
+   "ChatGPT",
+   "Log in",
+   "Sign up for free",
+   "Reply with the line K004437A, then two sentences about rivers, then the line END-K004437A. Nothing else.",
+   "Copy response",
+   "Share",
+   "Reply with the line K004437B, then a numbered list of 25 one-sentence facts about the moon, then a short python code block that prints hello, then the line END-K004437B. Nothing else.",
+   "Copy code",
+   "Copy response",
+   "Share",
+   "Reply with the line K004437C, then one sentence about tea, then the line END-K004437C. Nothing else.",
+   "Copy response",
+   "Share",
+   "Log in",
+   "Add files and more",
+   "Start dictation",
+   "Send message",
+   "Close",
+   "Continue with Google",
+   "Continue with Microsoft",
+   "Continue with Apple",
+   "Continue with phone",
+   "Continue"
+  ],
+  "inputs": [
+   {
+    "type": "file",
+    "name": "",
+    "id": "octane-mobile-composer-photos-input",
+    "ac": ""
+   },
+   {
+    "type": "file",
+    "name": "",
+    "id": "octane-mobile-composer-files-input",
+    "ac": ""
+   },
+   {
+    "type": "file",
+    "name": "",
+    "id": "octane-mobile-composer-camera-input",
+    "ac": ""
+   },
+   {
+    "type": "email",
+    "name": "login_hint",
+    "id": "mobile-auth-email",
+    "ac": "email"
+   }
+  ],
+  "frames": [
+   "https://chatgpt.com/backend-api/sentinel/frame.html?sv=20260810913b"
+  ],
+  "composer": true,
+  "dialog": [
+   "Log in or sign up You\u2019ll get smarter responses and can upload files, images, and"
+  ],
+  "accounts": [],
+  "body": "New chat\nImages\nPlugins\nDeep research\nSee plans and pricing\nSettings\nHelp\nGet responses tailored to you\n\nLog in to get answers based on saved chats, plus create images and upload files.\n\nLog in\nChatGPT\nLog in\nSign up for free\nYou said:\n\nReply with the line K004437A, then two sentences about rivers, then the line END-K004437A. Nothing else.\n\nChatGPT said:\n\nK004437A\nRivers are flowing bodies of water that shape landscapes and support ecosystems. They provide water for communities, agriculture, and wildlife.\nEND-K004437A\n\nYou said:\n\nReply with the line K004437B, then a numbered list of 25 one-sentence facts about the moon, then a short python code block that prints hello, then the line END-K004437B. Nothing else.\n\nChatGPT said:\n\nK004437B\n\nThe Moon is Earth's only natural satellite.\n\nThe Moon orbits Earth at an average distance of about 384,400 kilometers.\n\nThe Moon is about 4.5 billion years old.\n\nThe Moon has a diameter of about 3,474 kilometers.\n\nThe Moon's gravity is about one-sixth as strong as Earth's gravity.\n\nThe Moon has no substantial atmosphere like Earth's.\n\nThe Moon's surface is covered with craters, mountains, valleys, and plains.\n\nThe dark plains on the Moon are called maria.\n\nThe Moon reflects sunlight rather than producing its own visible light.\n\nThe Moon rotates on its axis.\n\nThe Moon takes about 27.3 days to orbit Earth relative to the stars.\n\nThe Moon's rotation period is also about 27.3 days.\n\nThe Moon is tidally locked to Earth.\n\nTidal locking means that nea"
+ }
+}
