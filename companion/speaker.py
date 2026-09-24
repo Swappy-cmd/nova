@@ -120,6 +120,31 @@ class Speaker:
                 continue
         return matched / len(h) >= 0.6
 
+    def strip_echo(self, heard: str) -> str:
+        """What is left of `heard` once our own speech is taken off the front.
+        An utterance that began while Nova was talking holds a run of her words
+        first and, maybe, the user's reply after them. Her words come back as one
+        contiguous run (whisper may drop or mangle a couple), so matching stops at
+        the first big jump - a reply that quotes her options stays the user's."""
+        raw = heard.split()
+        r = re.sub(r"[^a-z0-9' ]", " ", self.recent.lower()).split()
+        pos, last, matched, misses = None, -1, 0, 0
+        for i, w in enumerate(raw):
+            k = re.sub(r"[^a-z0-9']", "", w.lower())
+            if not k:
+                continue
+            j = next((j for j in range(pos or 0, len(r) if pos is None else min(len(r), pos + 3))
+                      if r[j] == k), None)
+            if j is None:
+                misses += 1
+                if pos is not None and misses > 2:
+                    break
+                continue
+            pos, last, matched, misses = j + 1, i, matched + 1, 0
+        if matched < 2:
+            return heard.strip()
+        return " ".join(raw[last + 1:]).strip()
+
     # ------------------------------------------------------------ control
     def stop(self) -> bool:
         """Cut everything, now."""

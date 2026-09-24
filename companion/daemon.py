@@ -446,6 +446,7 @@ class Daemon:
         checked_at = 0            # silence_ms at which we last transcribed this utterance
         partial = ""
         barge_checked = False
+        heard_me = False          # this utterance overlapped Nova's own speech
         try:
             for frame in mic.frames():
                 if self._quit.is_set():
@@ -462,8 +463,11 @@ class Daemon:
                         in_speech = True
                         buf = list(pre); speech_ms = FRAME_MS; silence_ms = 0; checked_at = 0; partial = ""
                         barge_checked = False
+                        heard_me = self.speaker.speaking.is_set()
                     continue
                 buf.append(frame)
+                if not heard_me and self.speaker.speaking.is_set():
+                    heard_me = True
                 if talking:
                     speech_ms += FRAME_MS; silence_ms = 0
                     # Barge-in: only for real speech, not a cough or a door. After
@@ -508,6 +512,14 @@ class Daemon:
                     vad.reset()
                     if speech_ms >= self.cfg.min_speech_ms:
                         audio = pcm16_to_float(b"".join(buf))
+                        if heard_me and not self.aec.active and not self.speaker.speaking.is_set():
+                            # Began while Nova was talking but ended after she stopped: the utterance
+                            # only closes after a pause, so a long reply finished first and the whole
+                            # echo used to go through as the user's words (24 Sep: Nova answered her
+                            # own replies). Keep only what follows her words, if anything.
+                            threading.Thread(target=self._on_echo_tail, args=(audio,), daemon=True).start()
+                            buf = []; pre = []; checked_at = 0; partial = ""
+                            continue
                         if self.speaker.speaking.is_set() and not self.aec.active:
                             # No echo canceller (default: the WebRTC one broke Nova's own voice on this
                             # machine). Most of what we hear while speaking is ourselves - but "stop" and a
@@ -533,6 +545,25 @@ class Daemon:
                     buf = []; pre = []; checked_at = 0; partial = ""
         finally:
             mic.close()
+
+    def _on_echo_tail(self, audio: np.ndarray) -> None:
+        """An utterance that overlapped Nova's speech: drop her words, pass on the rest."""
+        try:
+            t, nsp, lp = self.speech.stt.transcribe_scored(audio)
+        except Exception as exc:
+            log.error("transcription failed: %s", exc)
+            return
+        rest = self.speaker.strip_echo(t)
+        norm = re.sub(r"[^a-z' ]", "", rest.lower()).strip()
+        if not norm or norm in _HALLUCINATIONS or len(norm.split()) < 2 and not _STOP.match(rest):
+            log.info("ignored my own voice (%r)", t[:60])
+            return
+        if nsp > 0.7 or lp < -1.3:
+            log.info("dropped low-confidence tail after my voice: %s", rest)
+            return
+        log.info("heard after my own voice (%.1fs audio): %s  [dropped: %s]",
+                 len(audio) / 16000, rest, t[:len(t) - len(rest)].strip()[:60])
+        self.on_utterance(rest, source="voice")
 
     def _on_audio(self, audio: np.ndarray) -> None:
         t0 = time.monotonic()
