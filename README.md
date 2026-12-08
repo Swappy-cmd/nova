@@ -136,3 +136,6 @@ faster‑whisper needs and `HF_HOME` to the shared cache in
 Resource footprint while running: ~2.5 GB VRAM for speech (Kokoro 0.5 +
 whisper 1.5 + VAD), plus whatever Ollama model is selected (9B ≈ 7 GB,
 27B ≈ 17 GB), plus 1 GB for the embedding model. `ai stop` releases all of it.
+
+## How it was built
+The idea, the requirements and the design decisions (what Nova should do, when it should stay quiet, how it uses the GPU) are mine; I built it with Claude Code as a pair programmer, which is why most commits list Claude as co-author. Every feature was tested live on my laptop before it was kept.
