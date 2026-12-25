@@ -1,9 +1,13 @@
 # Companion ("Nova")
 
 A voice assistant that lives on this laptop, remembers you between
-conversations, and can do things on the machine. Nothing leaves the
-computer. Nothing runs until you start it; everything is unloaded when you
-stop it.
+conversations, and can do things on the machine. Speech and the default
+language models run on the laptop. Web search, reading web pages, the home
+camera's controls and the optional ChatGPT and Discord links go online.
+Nothing runs until you start it; everything is unloaded when you stop it.
+
+Status: parked. It works, but small local models often pick the wrong tool.
+I planned and tested it; AI wrote much of the code.
 
 ```
 ai start          # ~20 s: loads speech models, mic goes live
